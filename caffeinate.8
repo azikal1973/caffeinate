@@ -1,7 +1,9 @@
-.TH CAFFEINATE 8 "Oktober 2026" "caffeinate 0.3.0.0" "System Manager's Manual"
+.TH CAFFEINATE 8 "Oktober 2026" "caffeinate 0.3.0.1" "System Manager's Manual"
 .SH NAME
 caffeinate \- verhindert, dass das System im Auftrag eines Programms schlafen geht
 .SH SYNOPSIS
+Unter Linux:
+.br
 .B caffeinate
 .RB [ \-disu ]
 .RB [ \-t
@@ -9,10 +11,22 @@ caffeinate \- verhindert, dass das System im Auftrag eines Programms schlafen ge
 .RB [ \-w
 .IR pid ]
 .RI [ command " " arguments ...]
+.PP
+Unter Windows:
+.br
+.B caffeinate
+.RB [ \-dirsu ]
+.RB [ \-t
+.IR timeout ]
+.RB [ \-w
+.IR pid ]
+.RI [ command " " arguments ...]
 .SH BESCHREIBUNG
-Linux-Nachbau von
+Nachbau von
 .BR caffeinate (8)
-aus macOS. Parameter und Verhalten folgen Apples Quellcode.
+aus macOS fuer Linux und Windows. Parameter und Verhalten folgen Apples
+Quellcode. Was unter Windows anders ist, steht im Abschnitt
+.BR WINDOWS .
 .PP
 .B caffeinate
 legt Sperren (Assertions) gegen Ruhezustand und Bildschirmschoner an. Ohne
@@ -37,13 +51,28 @@ Verhindert den Ruhezustand bei Leerlauf. Der Bildschirm darf abschalten.
 .TP
 .B \-m
 Verhindert unter macOS, dass die Festplatte bei Leerlauf schlafen geht.
-Unter Linux gibt es kein Gegenstueck; die Option wird angenommen und ist
-ohne Wirkung.
+Unter Linux und Windows gibt es kein Gegenstueck; die Option wird
+angenommen und ist ohne Wirkung.
+.TP
+.B \-r
+Nur unter Windows: Windows Update installiert nichts und startet den
+Rechner nicht neu, solange
+.B caffeinate
+laeuft. Braucht Administratorrechte. Unter Linux ist
+.B \-r
+eine ungueltige Option. Siehe
+.BR WINDOWS .
 .TP
 .B \-s
 Verhindert System-Sleep, auch einen ausdruecklich angeforderten. Gilt nur
 am Netzteil; der Netzstatus wird alle 5 Sekunden geprueft. Das Zuklappen
-des Deckels wirkt in der Standardeinstellung von logind trotzdem.
+des Deckels wirkt in der Standardeinstellung von logind trotzdem. Unter
+Windows wirkt
+.B \-s
+wie
+.BR \-i ,
+nur am Netz; einen ausdruecklich angeforderten Standby verhindert es dort
+nicht.
 .TP
 .B \-u
 Meldet den Nutzer als aktiv (weckt den Bildschirm) und verhindert
@@ -76,11 +105,12 @@ sofort. Wird ignoriert, wenn ein command angegeben ist.
 .B \-h
 Gibt die Usage aus.
 .SH COMMAND
-Wie bei Apple wird
+Unter Linux wird wie bei Apple
 .B caffeinate
 selbst per exec zum command. PID, Exit-Status und Signale sind also die des
 commands, und Strg+C erreicht es direkt. Ein Hilfsprozess haelt die Sperren
-und endet mit dem command.
+und endet mit dem command. Zu Windows siehe
+.BR WINDOWS .
 .SH EXIT-STATUS
 Ohne command 0. Nach einem Signal (z. B. Strg+C) endet
 .B caffeinate
@@ -91,7 +121,8 @@ Grund und
 .RI \(dqFailed\ to\ create\  Typ \ assertion\(dq ,
 der Exit-Status ist 1. Bei einem ungueltigen Aufruf wird die Usage
 ausgegeben, Exit-Status 1. Mit command gilt dessen Exit-Status; ist es
-nicht zu finden, 127, sonst 126.
+nicht zu finden, 127, sonst 126. Zu Windows siehe
+.BR WINDOWS .
 .SH LINUX-UMSETZUNG
 .TP
 .B \-i
@@ -145,10 +176,98 @@ versucht es dann jede Minute erneut und meldet, wenn sie wieder da ist.
 .PP
 D-Bus und X11 werden direkt auf dem Socket gesprochen; ausser der libc wird
 keine Bibliothek gebraucht.
+.SH WINDOWS
+Die Windows-Fassung
+.RB ( caffeinate.exe ,
+Windows 10 und 11, x64 und ARM64) legt die Sperren als Power Requests an:
+.B \-i
+und
+.B \-s
+als SystemRequired,
+.B \-s
+nur am Netz (alle 5 Sekunden geprueft),
+.B \-d
+als DisplayRequired.
+.B \-u
+setzt mit einer Mausbewegung um 0 Pixel die Leerlaufzeit zurueck, weckt so
+den Bildschirm und haelt ihn dann an wie
+.BR \-d ,
+ohne
+.B \-t
+wie ueberall 5 Sekunden lang.
+Die Sperren zeigt
+.B powercfg /requests
+(als Administrator) mit dem Grund, etwa
+\(dqcaffeinate asserting forever\(dq.
+Sie enden mit dem Prozess, auch wenn er im Task-Manager beendet wird.
+Ohne
+.B \-r
+braucht
+.B caffeinate
+keine Administratorrechte.
+.PP
+Windows kennt kein exec:
+.B caffeinate
+startet das command und wartet darauf, der Exit-Status ist der des
+commands. Strg+C geht an das command,
+.B caffeinate
+ignoriert es; hat das command keine Konsole (etwa notepad), endet
+.B caffeinate
+und das Programm laeuft ohne Sperre weiter. Ein command ohne
+Verzeichnisangabe wird wie in PowerShell nur entlang
+.B PATH
+gesucht, nicht im aktuellen Verzeichnis (dort:
+.BR .\eskript.cmd ).
+Endet der Name nicht auf eine Endung aus
+.BR PATHEXT ,
+werden die Endungen aus
+.B PATHEXT
+der Reihe nach angehaengt, davon aber nur .com, .exe, .bat und .cmd.
+Batchdateien laufen ueber
+.BR "cmd.exe /d /s /c" .
+Endet
+.B caffeinate
+durch Strg+C, das Schliessen des Fensters oder das Ende der Sitzung, ist
+der Exit-Status 0xC000013A, auch mit command.
+.PP
+.B \-r
+pausiert Windows Update jeweils bis 24 Stunden im Voraus und verlaengert
+alle 30 Minuten. Zusaetzlich legt es die Nutzungszeit (Richtlinie
+SetActiveHours) von einer Stunde vor jetzt bis 17 Stunden danach und
+schiebt sie mit, damit ein schon installiertes Update keinen Neustart
+ausloest. Die alten Werte werden vorher unter
+.B HKLM\eSOFTWARE\ecaffeinate
+gesichert und am Ende zurueckgeschrieben, auch beim Abmelden oder
+Herunterfahren. Hat jemand anderes inzwischen einen Wert geaendert, bleibt
+dessen Gruppe (Nutzungszeit oder Pause) ganz so, wie sie ist, und
+.B caffeinate
+schreibt sie nicht mehr. Nach einem gewaltsamen Ende laeuft die Pause
+nach spaetestens 24 Stunden aus; die Nutzungszeit stellt erst das naechste
+.B caffeinate \-r
+wieder her, etwa
+.BR "caffeinate \-r \-t 1" .
+Von mehreren gleichzeitigen
+.B caffeinate \-r
+verwaltet nur eines die Einstellungen, die anderen warten und uebernehmen,
+wenn es endet. Auf verwalteten Rechnern (Intune, Gruppenrichtlinie mit
+Fristen) setzt sich die Frist der Organisation durch.
+.PP
+Unter Windows verhindert
+.BR caffeinate ,
+auch mit
+.BR \-s ,
+keinen Standby, den man selbst ausloest (Energie sparen, Netzschalter,
+Zuklappen des Deckels), so wie
+.B \-i
+unter Linux und macOS. Neustarts durch einen Administrator oder einen
+Installer haelt es ebenfalls nicht auf. Installation,
+Schritt-fuer-Schritt-Anleitung und Fehlersuche stehen in der README des
+Projekts.
 .SH UMGEBUNG
 .TP
 .B CAFFEINATE_DEBUG
-Ist sie gesetzt (und nicht 0), wird jede Sperre auf stderr protokolliert.
+Ist sie gesetzt (und nicht 0), wird jeder Schritt auf stderr
+protokolliert, unter Linux wie unter Windows.
 .TP
 .B DBUS_SESSION_BUS_ADDRESS
 Adresse des Session-Busses. Fehlt sie oder ist der Bus dort nicht
@@ -182,7 +301,12 @@ Kein Ruhezustand, solange make laeuft.
 .B caffeinate \-d \-t 3600
 Bildschirm eine Stunde anlassen; Strg+C beendet vorher.
 .TP
-.B caffeinate \-w 4711
-Wach bleiben, bis Prozess 4711 endet.
+.B caffeinate \-w 4712
+Wach bleiben, bis Prozess 4712 endet.
+.TP
+.B caffeinate \-r
+Unter Windows, im Terminal als Administrator: kein Standby und kein
+Neustart durch Windows Update, bis Strg+C.
 .SH SIEHE AUCH
-.BR systemd\-inhibit (1)
+.BR systemd\-inhibit (1),
+\%https://github.com/azikal1973/caffeinate

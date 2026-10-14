@@ -1,6 +1,6 @@
 # caffeinate für Linux und Windows
 
-Version 0.3.0.0
+Version 0.3.0.1
 
 Nachbau von macOS-`caffeinate(8)` in C. Parameter und Verhalten folgen Apples
 Quellcode (PowerManagement/caffeinate), sodass man zwischen Mac, Linux und Windows
@@ -11,6 +11,9 @@ nichts braucht. Statisch gelinkt
 läuft das Binary auf jeder Distribution, ohne dass etwas installiert werden muss.
 Die Windows-Fassung wird mit zig zu einer einzelnen `.exe` gebaut, siehe
 [Windows](#windows).
+
+**Unter Windows und noch nie ein Kommandozeilenprogramm installiert?** Dann direkt zu
+[Erste Schritte unter Windows 11](#erste-schritte-unter-windows-11).
 
 ```
 caffeinate [-disu] [-t timeout] [-w Process ID] [command arguments...]
@@ -264,7 +267,7 @@ caffeinate                     # kein Standby, bis Strg+C
 caffeinate -r                  # dazu kein Neustart durch Windows Update (Terminal als Administrator)
 caffeinate -d -t 3600          # eine Stunde lang bleibt auch der Bildschirm an
 caffeinate npm run build       # solange der Befehl läuft; npm.cmd wird über PATHEXT gefunden
-caffeinate -w 4711             # bis Prozess 4711 endet
+caffeinate -w 4712             # bis Prozess 4712 endet
 ```
 
 Damit Terminals ungestört weiterlaufen, bis man sie selbst beendet, reicht in einem Terminal mit
@@ -272,7 +275,195 @@ Administratorrechten `caffeinate -r`. Der Rechner geht nicht von selbst in den S
 Windows Update startet ihn nicht neu. Strg+C oder das Schließen des Fensters beenden caffeinate,
 danach gilt alles wieder wie vorher.
 
-### Installieren
+### Erste Schritte unter Windows 11
+
+Diese Anleitung setzt nichts voraus. Unter Windows 10 sind die Schritte dieselben, nur einige Menüs
+und Fenster sehen anders aus.
+
+Was Windows in den Einstellungen „Energiesparmodus“ (in älteren Versionen „Ruhezustand“) und im
+Startmenü „Energie sparen“ nennt, heißt hier Standby.
+
+#### 1. Ein Terminal öffnen
+
+caffeinate hat kein Fenster mit Schaltflächen, es läuft in einem Terminal. Rechtsklick auf den
+Start-Knopf (oder Windows-Taste + X) und **Terminal** wählen (unter Windows 10 „Windows
+PowerShell“). Es öffnet sich ein Fenster mit
+PowerShell, in das man Befehle tippt und mit Enter abschickt. Eingefügt wird mit Strg+V oder einem
+Rechtsklick. Fragt das Terminal beim Einfügen mehrerer Zeilen nach, „Trotzdem einfügen“ wählen.
+
+Für `-r` braucht es ein **Terminal (Administrator)**, im selben Menü. Windows fragt „Möchten Sie
+zulassen, dass durch diese App Änderungen an Ihrem Gerät vorgenommen werden?“, darauf „Ja“. Der
+Titel des Fensters beginnt dann mit „Administrator:“.
+
+#### 2. Installieren
+
+Diese Befehle in ein normales Terminal (nicht Administrator) einfügen und Enter drücken. Kopieren
+lässt sich der Kasten mit dem Symbol an seiner rechten oberen Ecke. Die Befehle laden die
+passende Datei für den Rechner (x64 oder ARM64) aus dem neuesten Release, legen sie als
+`caffeinate.exe` unter `%LOCALAPPDATA%\Programs\caffeinate` ab und tragen diesen Ordner in den `Path`
+des eigenen Kontos ein. Administratorrechte braucht das nicht.
+
+```powershell
+$dir  = "$env:LOCALAPPDATA\Programs\caffeinate"
+$arch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'aarch64' } else { 'x86_64' }
+New-Item -ItemType Directory -Force $dir | Out-Null
+Invoke-WebRequest "https://github.com/azikal1973/caffeinate/releases/latest/download/caffeinate-$arch-windows.exe" -OutFile "$dir\caffeinate.exe" -UseBasicParsing
+$key  = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+$have = $path -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') }
+if ($have -notcontains $dir) {
+    $key.SetValue('Path', ((@($path -split ';') -ne '') + $dir) -join ';', 'ExpandString')
+}
+$key.Close()
+# meldet Windows, dass sich die Umgebung geändert hat
+[Environment]::SetEnvironmentVariable('CAFFEINATE_SETUP', '1', 'User')
+[Environment]::SetEnvironmentVariable('CAFFEINATE_SETUP', $null, 'User')
+```
+
+Der `Path` wird dabei direkt in der Registry ergänzt, damit Einträge wie `%USERPROFILE%\…` erhalten
+bleiben.
+
+Danach **alle Terminal-Fenster schließen** und ein neues öffnen, denn nur neue Fenster sehen den
+geänderten `Path`. Zur Probe:
+
+```powershell
+caffeinate -h
+```
+
+Erscheint `usage: caffeinate [-dirsu] [-t timeout] [-w Process ID] [command arguments...]`, ist
+caffeinate installiert. Für ein Update führt man denselben Block noch einmal aus, während kein
+caffeinate läuft.
+
+<details>
+<summary>Dasselbe von Hand, ohne PowerShell-Befehle</summary>
+
+1. Unter Einstellungen › System › Info steht bei **Systemtyp** „x64-basierter Prozessor“ (Intel,
+   AMD) oder „ARM-basierter Prozessor“ (etwa Snapdragon). Entsprechend
+   `caffeinate-x86_64-windows.exe` oder `caffeinate-aarch64-windows.exe` von der
+   [Release-Seite](https://github.com/azikal1973/caffeinate/releases/latest) unter „Assets“
+   herunterladen.
+2. Im Explorer in die Adressleiste `%LOCALAPPDATA%` eingeben, Enter. Dort in den Ordner `Programs`
+   wechseln (fehlt er, ihn anlegen) und darin einen Ordner `caffeinate` anlegen.
+3. Die heruntergeladene Datei in diesen Ordner verschieben und in `caffeinate.exe` umbenennen. Zeigt
+   der Explorer keine Dateiendungen an, heißt sie dort `caffeinate-x86_64-windows` und wird nur in
+   `caffeinate` umbenannt, sonst entsteht `caffeinate.exe.exe`. (Im Explorer schaltet Anzeigen ›
+   Einblenden › Dateinamenerweiterungen die Endungen ein.)
+4. Start-Knopf anklicken, `Umgebungsvariablen` tippen und „Umgebungsvariablen für dieses Konto
+   bearbeiten“ öffnen. Oben unter „Benutzervariablen“ die Zeile **Path** auswählen, „Bearbeiten“,
+   „Neu“, den Ordner eintragen (`%LOCALAPPDATA%\Programs\caffeinate`), zweimal „OK“.
+5. Alle Terminal-Fenster schließen, ein neues öffnen und `caffeinate -h` eingeben, wie oben.
+
+</details>
+
+**Warnungen beim Herunterladen:** caffeinate ist nicht digital signiert. Edge meldet deshalb
+eventuell, die Datei werde „nicht häufig heruntergeladen“. Dann über „…“ an der Meldung
+„Beibehalten“ wählen und im folgenden Fenster „Mehr anzeigen“ › „Trotzdem beibehalten“. Ob die
+Datei unverändert ist, zeigt der Vergleich mit den Prüfsummen des Releases. Erscheint dabei eine
+Zeile, die auf `caffeinate-x86_64-windows.exe` (bzw. `aarch64`) endet, stimmt die Datei. Bleibt die
+Ausgabe leer, stimmt sie nicht:
+
+```powershell
+Invoke-WebRequest https://github.com/azikal1973/caffeinate/releases/latest/download/SHA256SUMS -OutFile "$env:TEMP\SHA256SUMS" -UseBasicParsing
+Select-String (Get-FileHash "$env:LOCALAPPDATA\Programs\caffeinate\caffeinate.exe").Hash "$env:TEMP\SHA256SUMS"
+```
+
+Ist unter Windows-Sicherheit › App- und Browsersteuerung › **Smart App Control** „Ein“ eingestellt,
+kann Windows Programme ohne Signatur ganz blockieren, auch caffeinate. Ausnahmen für einzelne
+Programme kennt Smart App Control nicht. Wer es deswegen ausschaltet, sollte vorher den Hinweis auf
+der Einstellungsseite lesen: Je nach Windows-Version lässt es sich danach nur wieder einschalten,
+indem man den PC zurücksetzt. Steht es auf „Auswertung“, kann Windows es später von selbst
+einschalten.
+
+#### 3. Benutzen
+
+```powershell
+caffeinate                                 # der Rechner bleibt wach, bis Strg+C
+caffeinate -di                             # Rechner und Bildschirm bleiben an
+caffeinate -t 7200                         # zwei Stunden lang (Angabe in Sekunden)
+caffeinate robocopy D:\Fotos E:\Fotos /E   # wach, bis die Kopie fertig ist
+```
+
+Solange caffeinate läuft, zeigt es nichts an und das Terminal nimmt keine Befehle an. Das Fenster
+darf minimiert werden, aber nicht geschlossen: **Schließen oder Strg+C beendet caffeinate**, danach
+gilt wieder alles wie vorher. Für andere Arbeit öffnet man ein zweites Terminal oder einen neuen Tab
+(Strg+Umschalt+T).
+
+Wach bleiben, bis ein schon laufendes Programm fertig ist: Dessen Nummer (PID) steht im Task-Manager
+(Strg+Umschalt+Esc) unter **Details** in der Spalte „PID“, oder `Get-Process` zeigt sie in der Spalte
+„Id“, etwa `Get-Process -Name robocopy`. Dann:
+
+```powershell
+caffeinate -w 4712                         # 4712 durch die angezeigte PID ersetzen
+```
+
+Soll der Rechner über Nacht arbeiten, ohne dass Windows Update ihn neu startet, im
+**Terminal (Administrator)**:
+
+```powershell
+caffeinate -r
+```
+
+Die eigentliche Arbeit (etwa ein Kopiervorgang) läuft in einem anderen Fenster. caffeinate bleibt
+offen, bis man es am nächsten Morgen mit Strg+C beendet. Solange es läuft, zeigt Einstellungen ›
+Windows Update „Einige Einstellungen werden von Ihrer Organisation verwaltet“; das verschwindet mit
+dem Ende. Was `-r` genau tut, steht [unten](#windows-update-aufhalten--r).
+
+Ist das eigene Konto kein Administrator, fragt Windows beim Terminal (Administrator) nach Name und
+Passwort eines Administrators. Das Terminal läuft dann unter dessen Konto und kennt den eigenen
+`Path` nicht. Den vollen Pfad zeigt vorher ein normales Terminal mit `(Get-Command caffeinate).Source`.
+Im Terminal (Administrator) gehört er in Anführungszeichen hinter ein `&`, etwa:
+
+```powershell
+& "C:\Users\anna\AppData\Local\Programs\caffeinate\caffeinate.exe" -r
+```
+
+Startet das Terminal unter dem anderen Konto nicht, geht es auch so: Start-Knopf, `PowerShell`
+tippen, bei „Windows PowerShell“ „Als Administrator ausführen“ wählen.
+
+Ob die Standby-Sperre wirkt, zeigt `powercfg /requests` in einem Terminal (Administrator): Unter
+`SYSTEM:` (mit `-d` unter `DISPLAY:`, mit `-di` unter beiden) steht caffeinate.exe mit einer Zeile wie
+`caffeinate asserting forever`. Was `-r` tut, erscheint dort nicht.
+
+#### 4. Wenn etwas nicht klappt
+
+| Meldung oder Verhalten | Ursache und Abhilfe |
+|---|---|
+| `Die Benennung "caffeinate" wurde nicht als Name eines Cmdlet, … erkannt.` (in PowerShell 7: `Der Begriff „caffeinate“ wird nicht als Name eines Cmdlets, … erkannt.`) | Das Terminal war schon vor der Installation offen: alle Terminal-Fenster schließen, neu öffnen. Hilft das nicht, mit `Get-ChildItem $env:LOCALAPPDATA\Programs\caffeinate` nachsehen, ob dort genau `caffeinate.exe` liegt. |
+| `caffeinate: Windows Update lässt sich nur mit Administratorrechten aufhalten (Terminal als Administrator starten)` | `-r` braucht ein Terminal (Administrator), siehe Schritt 1. |
+| `caffeinate: robocopx: Das System kann die angegebene Datei nicht finden` | Den Befehl hinter caffeinate gibt es nicht, meist ein Tippfehler. caffeinate sucht ihn wie PowerShell im `Path`, nicht im aktuellen Ordner. Ein Skript im aktuellen Ordner startet `caffeinate .\name.cmd`, ein PowerShell-Skript `caffeinate powershell -File .\skript.ps1`. |
+| `Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert.` | Smart App Control blockiert caffeinate, siehe Schritt 2. |
+| Der Rechner geht trotzdem in den Standby | Zuklappen des Laptops, der Netzschalter und Start › Ein/Aus › Energie sparen wirken immer, siehe [Was caffeinate unter Windows nicht verhindert](#was-caffeinate-unter-windows-nicht-verhindert). |
+| Der Hinweis „von Ihrer Organisation verwaltet“ bleibt nach dem Ende stehen | caffeinate `-r` wurde gewaltsam beendet (Task-Manager, Absturz, Strom weg). Im Terminal (Administrator) `caffeinate -r -t 1` ausführen, das stellt die alten Einstellungen wieder her. |
+
+`CAFFEINATE_DEBUG` zeigt jeden Schritt an: `$env:CAFFEINATE_DEBUG = 1` und danach caffeinate im
+selben Fenster starten.
+
+#### 5. Deinstallieren
+
+1. Jedes laufende caffeinate beenden (Strg+C oder Fenster schließen). Steht unter Einstellungen ›
+   Windows Update noch „von Ihrer Organisation verwaltet“, vorher im Terminal (Administrator)
+   `caffeinate -r -t 1` ausführen.
+2. In einem normalen Terminal Programm und `Path`-Eintrag entfernen. Läuft noch ein caffeinate,
+   sagen die Befehle das und ändern nichts:
+
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\caffeinate"
+if (Get-Process caffeinate -ErrorAction SilentlyContinue) { 'caffeinate läuft noch, erst beenden' } else {
+    Remove-Item -Recurse -Force $dir
+    $key  = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $keep = @($path -split ';' | Where-Object { $_ -and [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ne $dir })
+    $key.SetValue('Path', $keep -join ';', 'ExpandString')
+    $key.Close()
+    [Environment]::SetEnvironmentVariable('CAFFEINATE_SETUP', '1', 'User')
+    [Environment]::SetEnvironmentVariable('CAFFEINATE_SETUP', $null, 'User')
+}
+```
+
+Nach einem normalen Ende hinterlässt caffeinate nichts, auch nicht mit `-r`: Die Sicherung unter
+`HKLM\SOFTWARE\caffeinate` wird dann gelöscht.
+
+### Installieren und selbst bauen
 
 Das fertige `caffeinate-x86_64-windows.exe` bzw. `caffeinate-aarch64-windows.exe` aus den Releases
 als `caffeinate.exe` in ein Verzeichnis im `PATH` legen. Es braucht keine DLLs außer denen von
@@ -309,8 +500,9 @@ Ohne `-r` braucht caffeinate keine Administratorrechte.
 Mit command startet caffeinate den Befehl und wartet auf ihn, denn Windows kennt kein `exec`. Der
 Befehl bekommt den Rest der Befehlszeile unverändert, caffeinate endet mit seinem Exit-Code. Strg+C
 geht an den Befehl, caffeinate selbst ignoriert es. Hat der Befehl keine Konsole (`caffeinate
-notepad`), beendet Strg+C caffeinate, und das Programm läuft ohne Sperre weiter. Ohne command endet
-caffeinate durch Strg+C mit dem Status, den Windows dafür vorsieht (`0xC000013A`).
+notepad`), beendet Strg+C caffeinate, und das Programm läuft ohne Sperre weiter. Endet caffeinate
+selbst, durch Strg+C, das Schließen des Fensters oder das Ende der Sitzung, ist der Exit-Status der,
+den Windows dafür vorsieht (`0xC000013A`), auch mit command.
 
 Den Befehl sucht caffeinate wie PowerShell: ein Name ohne Verzeichnis nur entlang `PATH`, nicht
 zuerst im aktuellen Verzeichnis, wie es cmd.exe täte. Ohne Endung probiert es die aus `PATHEXT`,
@@ -365,7 +557,9 @@ Grenzen:
 
 - Standby, den man selbst auslöst: Start › Ein/Aus › Energie sparen, den Netzschalter oder das
   Zuklappen des Laptops. Das gilt ebenso für `-i` auf Linux und dem Mac. Dagegen hilft nur eine Einstellung
-  unter Systemsteuerung › Energieoptionen.
+  unter Systemsteuerung › Hardware und Sound › Energieoptionen › „Auswählen, was beim Zuklappen des
+  Computers geschehen soll“ (auf PCs ohne Deckel „Auswählen, was beim Drücken von Netzschaltern
+  geschehen soll“).
 - Abmelden: Das tut Windows nicht von selbst. Ein gesperrter Bildschirm hält keine Programme an,
   Terminals laufen dahinter weiter. Mit `-d` bleibt der Bildschirm an, eine Sperre, die beim
   Ausschalten des Bildschirms kommt, bleibt damit aus. Ob ein Bildschirmschoner mit Anmeldung oder
@@ -381,6 +575,9 @@ powercfg /change standby-timeout-ac 0    # am Netz nie Standby; zurück z. B. mi
 powercfg /change monitor-timeout-ac 0    # Bildschirm bleibt an
 powercfg /requests                       # wer gerade Standby oder Bildschirm-Aus verhindert (Administrator)
 ```
+
+Dieselben Zeiten stellt man unter Einstellungen › System › Strom und Akku › Bildschirm und
+Ruhezustand ein; die Seite findet auch die Suche in den Einstellungen nach „Energiesparmodus“.
 
 Updates pausieren (bis zu fünf Wochen) und die Nutzungszeit (bis zu 18 Stunden) stellt man unter
 Einstellungen › Windows Update ein. Microsofts PowerToys enthalten mit „Awake“ ein Werkzeug, das
