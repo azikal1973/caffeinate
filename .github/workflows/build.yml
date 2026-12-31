@@ -66,7 +66,9 @@ jobs:
       - name: Bauen und testen
         run: |
           sudo apt-get update && sudo apt-get install -y dbus python3-gi xvfb
-          make && make test
+          make
+          make test > test.log 2>&1 || { cat test.log; sh tests/annotate.sh test.log; exit 1; }
+          cat test.log
 
   # Static binary (musl) that runs on every distribution without installation.
   # All tests run here with exactly this binary; on aarch64 they run only here.
@@ -143,7 +145,10 @@ jobs:
         with:
           name: caffeinate-windows
       - name: Testen
-        run: sh tests/windows.sh ./caffeinate-${{ matrix.arch }}-windows.exe
+        run: |
+          sh tests/windows.sh ./caffeinate-${{ matrix.arch }}-windows.exe > test.log 2>&1 ||
+            { cat test.log; sh tests/annotate.sh test.log; exit 1; }
+          cat test.log
 
   # On a tag v*, attach the binaries to a release.
   release:

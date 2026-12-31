@@ -843,7 +843,9 @@ check "-s ohne System-Bus: Meldung" "Failed to create PreventSystemSleep asserti
 # ---------------------------------------------------------------- sudo caffeinate (see sudo_tests)
 if [ "$(id -u)" = 0 ]; then
 	sudo_tests
-elif unshare --map-root-user --map-auto true 2>/dev/null; then
+elif unshare --map-root-user --map-auto setpriv --reuid=65534 --regid=65534 --clear-groups true 2>/dev/null; then
+	# Ubuntu lets a user create such a namespace but gives no rights in it, so
+	# try what the tests do: becoming another user
 	unshare --map-root-user --map-auto sh "$0" "$C" sudo || fail=1
 else
 	echo "skip sudo: needs root, or a user namespace with more than one user"
