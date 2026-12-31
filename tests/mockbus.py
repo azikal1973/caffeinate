@@ -14,6 +14,8 @@
 #   gsm        org.gnome.SessionManager (GNOME, Cinnamon, MATE)
 #   login1     org.freedesktop.login1 (Inhibit returns an fd)
 #   login1-denied  like login1, but Inhibit is refused (logind without polkit)
+#   login1-mute    like login1, but Inhibit is never answered (logind waiting for polkit)
+#   login1-nopolkit  like login1, but Inhibit fails because polkit cannot be started
 #   ck         org.freedesktop.ConsoleKit (likewise)
 #   noisy      not a service: ahead of every reply, unrelated signals to the caller, a
 #              small one and an oversized one, both carrying fds
@@ -83,6 +85,9 @@ SERVICES = {
     "ck": ("org.freedesktop.ConsoleKit", "org.freedesktop.ConsoleKit.Manager", SEAT_XML,
            ["/org/freedesktop/ConsoleKit/Manager"]),
 }
+for tag in ("login1-mute", "login1-nopolkit"):
+    SERVICES[tag] = SERVICES["login1"]
+unanswered = []  # calls of login1-mute, kept so that no reply is ever sent
 
 log = open(sys.argv[1], "a", buffering=1, encoding="utf-8", errors="replace")
 wanted = sys.argv[2:]
@@ -114,13 +119,30 @@ def noise(conn, destination, text, fd_count):
     conn.send_message(message, Gio.DBusSendMessageFlags.NONE)
 
 
+def peer_uid(conn, sender):
+    """The user the bus saw when the caller connected."""
+    reply = conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                           "GetConnectionUnixUser", GLib.Variant("(s)", (sender,)),
+                           None, Gio.DBusCallFlags.NONE, 5000, None)
+    return reply.unpack()[0]
+
+
 def make_handler(tag):
     def handler(conn, sender, path, _iface, method, params, invocation):
         args = params.unpack()
+        if os.environ.get("MOCK_UID"):
+            out(tag, "peer", "uid=%d" % peer_uid(conn, sender))
         if noisy:
             noise(conn, sender, "x", 2)
             noise(conn, sender, "x" * 20000, 4)
-        if tag == "login1-denied":
+        if tag == "login1-mute":
+            out(tag, "Inhibit-ohne-Antwort", args[0])
+            unanswered.append(invocation)
+        elif tag == "login1-nopolkit":
+            out(tag, "Inhibit-ohne-polkit", args[0])
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.TimedOut",
+                                         "Failed to activate service 'org.freedesktop.PolicyKit1': timed out")
+        elif tag == "login1-denied":
             out(tag, "Inhibit-abgelehnt", args[0])
             invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Permission denied")
         elif tag in ("login1", "ck"):

@@ -201,12 +201,12 @@ Wo Apples Manpage und Apples Code sich widersprechen, folgt dieser Nachbau dem C
 | Umgebung | Status |
 |---|---|
 | KDE Plasma | getestet; PowerDevil setzt eine Sperre erst 5 s nach der Anforderung durch |
-| GNOME, Cinnamon, MATE | über `org.gnome.SessionManager`; `-d` unter GNOME und Cinnamon über den ScreenSaver-Proxy des settings-daemon (gegen Mock-Dienst getestet) |
-| XFCE | über xfce4-power-manager, auch wenn er erst später startet; ohne ihn der Bildschirmschoner (gegen Mock-Dienst getestet). Dort hält auch `-i` den Bildschirm an |
+| GNOME, Cinnamon, MATE | über `org.gnome.SessionManager`; `-d` unter GNOME und Cinnamon über den ScreenSaver-Proxy des settings-daemon. Dort nimmt `-d` zusätzlich die Sperre von `-i`: Bei gesperrtem Bildschirm ginge GNOME sonst in den Ruhezustand. Geprüft mit dem echten `gnome-session` 48 (Debian 13), Cinnamon und MATE gegen Mock-Dienste |
+| XFCE | über xfce4-power-manager, auch wenn er erst später startet; ohne ihn der Bildschirmschoner. Dort hält auch `-i` den Bildschirm an. xfce4-power-manager ist echt geprüft (Debian 13), der Bildschirmschoner gegen Mock-Dienst |
 | i3, dwm, bspwm, Openbox … (X11 ohne Desktop-Dienst) | `-d` und `-u` über den X-Server (gegen Xvfb getestet), `-i` über logind |
 | Hyprland (hypridle) | über ScreenSaver-D-Bus bzw. logind |
 | sway, river, niri … (swayidle ab 1.7) | über logind `idle`, sofern swayidle mit logind verbunden ist (eines von `before-sleep`, `after-resume`, `lock`, `unlock`, `idlehint` konfiguriert) |
-| TTY / SSH | logind `idle` bzw. `sleep`; das wirkt auf logind selbst und auf Dienste, die dessen Sperren beachten |
+| TTY / SSH, Server ohne Oberfläche | logind `idle`, `sleep` bzw. `sleep:handle-lid-switch`; das wirkt auf logind selbst und auf Dienste, die dessen Sperren beachten. Verweigerte Sperren: siehe [Rechte](#rechte-passwort-und-sudo). Geprüft mit echtem logind, polkit und sudo (Debian 13), auch ohne und mit hängendem polkit |
 | systemd oder elogind | beide (Artix, Devuan, Void, Alpine, Gentoo/OpenRC) |
 | ohne logind | ConsoleKit2, gleiche Schnittstelle (gegen Mock-Dienst getestet) |
 | glibc oder musl | beide |
@@ -218,17 +218,42 @@ Wo Apples Manpage und Apples Code sich widersprechen, folgt dieser Nachbau dem C
 X11-Sitzungen über den X-Server. Unter GNOME auf Wayland wirkt es nur als Display-Sperre.
 
 `-s` braucht die Erlaubnis von logind (polkit-Aktion `org.freedesktop.login1.inhibit-block-sleep`). In
-der Standardeinstellung haben sie root und Nutzer mit lokaler Sitzung. Wer nur über SSH angemeldet ist,
-müsste ein Admin-Passwort eingeben, `-s` schlägt dann fehl. Die `idle`-Sperre von `-i`, `-d` und `-u`
-darf jeder anlegen, solange polkit überhaupt läuft.
+der Standardeinstellung haben sie root und Nutzer mit lokaler Sitzung. Die `idle`-Sperre von `-i`, `-d`
+und `-u` darf jeder anlegen, solange polkit überhaupt läuft.
 
 `-l` braucht zusätzlich `org.freedesktop.login1.inhibit-handle-lid-switch`, in der Standardeinstellung
-nur für lokale Sitzungen: Über SSH schlägt `-l` fehl. Beide Teile der Sperre sind nötig. Ein Desktop,
-der den Deckel selbst auswertet (KDE), bittet logind um den Ruhezustand und wird an `sleep` abgewiesen.
-Ohne so einen Desktop wertet logind den Deckel selbst aus und beachtet dabei nur `handle-lid-switch`.
+nur für lokale Sitzungen. Beide Teile der Sperre sind nötig. Ein Desktop, der den Deckel selbst
+auswertet (KDE), bittet logind um den Ruhezustand und wird an `sleep` abgewiesen. Ohne so einen
+Desktop wertet logind den Deckel selbst aus und beachtet dabei nur `handle-lid-switch`.
+
+`-l` hängt an keinem Desktop: Unter KDE, GNOME, XFCE, jedem Fenstermanager und auf einem Server ohne
+Oberfläche ist es dieselbe Sperre bei logind.
 
 Die `idle`-Sperre bei logind beachten nicht alle: Steht ein Rechner am GNOME-Anmeldebildschirm, legt
-ihn dessen Energieverwaltung trotzdem schlafen. Wer dort über SSH arbeitet, braucht `-s` als root.
+ihn dessen Energieverwaltung trotzdem schlafen. Wer dort über SSH arbeitet, braucht `-s`.
+
+## Rechte: Passwort und sudo
+
+**In der eigenen Sitzung am Rechner braucht caffeinate keine Rechte**, weder `sudo` noch ein Passwort.
+
+**Wird eine Sperre verweigert** (`-l` oder `-s` über SSH, jede Sperre auf einem Server ohne polkit) und
+sitzt jemand am Terminal, fragt caffeinate über `sudo` nach dem Passwort, ohne `sudo` über `doas`:
+
+- Ohne command übernimmt `sudo` den ganzen Lauf.
+- **Mit command läuft das command unter deinem Nutzer**, nicht als root. Ein zweites caffeinate hält
+  als root die Sperren, bis das command endet. Es hält sie, bevor das command beginnt.
+- Falsches Passwort: Das command läuft trotzdem, ohne die Sperre, und die Meldung nennt sie.
+- Ein- und Ausgabe des commands dürfen Pipes sein (`tar c . | caffeinate -l gzip > x.tgz`): Das
+  Passwort liest `sudo` direkt vom Terminal, von den Daten nimmt es nichts.
+- Ohne Terminal (cron, Dienst), mit umgeleiteter Fehlerausgabe und als Hintergrundjob wird nicht
+  gefragt: `Failed to create … assertion`, Exit 1.
+
+**Selbst mit `sudo` gestartet** tut caffeinate dasselbe wie ohne: Die Desktop-Dienste fragt es als der
+Nutzer, der `sudo` aufgerufen hat (ebenso bei `su`, `doas` und `pkexec`), damit etwa `-i` den
+Bildschirm nicht anhält. Ein command läuft dann allerdings als root, wie bei jedem `sudo`-Aufruf.
+
+`sudo` sucht Programme nicht in `~/.local/bin`. Wer `sudo caffeinate` tippen will, installiert
+systemweit: `sudo make install PREFIX=/usr/local`.
 
 ## Ohne caffeinate: Bordmittel
 

@@ -101,6 +101,7 @@ cat > "$T/bus.conf" <<EOF
   <type>session</type>
   <listen>unix:tmpdir=/tmp</listen>
   <policy context="default">
+    <allow user="*"/>
     <allow send_destination="*" eavesdrop="true"/>
     <allow eavesdrop="true"/>
     <allow own="*"/>
@@ -115,6 +116,46 @@ export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$T/system"
 export XDG_RUNTIME_DIR="$T"	# no $T/bus there: the real session bus is out of reach
 unset CAFFEINATE_DEBUG
 
+# ---------------------------------------------------------------- sudo caffeinate
+# as root with SUDO_UID: the desktop services are asked as that user, whose
+# session bus it is; logind is asked as root. Needs root - a user namespace with
+# more than one user does.
+sudo_tests() {
+	chmod 755 "$T"	# the other user has to reach the sockets
+	: > "$LOG"
+	MOCK_UID=1
+	export MOCK_UID
+	mock session pm
+	m=$mock_pid
+	mock system login1
+	ml=$mock_pid
+	unset MOCK_UID
+
+	out=$(SUDO_UID=65534 SUDO_GID=65534 "$C" -i sh -c 'id -u')
+	check "sudo -i: the command runs as root" 0 "$out"
+	has "sudo -i: the desktop service is asked as the user" "^pm peer uid=65534\$"
+	has "sudo -i: PowerManagement.Inhibit, not logind idle" "^pm .* Inhibit cookie="
+	hasnt "sudo -i: no logind lock" "^login1 "
+	waitlog "^pm .* UnInhibit "
+
+	: > "$LOG"
+	SUDO_UID=65534 SUDO_GID=65534 "$C" -l -t 1
+	has "sudo -l: logind is asked as root" "^login1 peer uid=0\$"
+	has "sudo -l: the lid lock" "^login1 Inhibit what=sleep:handle-lid-switch "
+
+	for bad in abc 0 -1 ''; do
+		: > "$LOG"
+		SUDO_UID=$bad SUDO_GID=65534 "$C" -i -t 1
+		has "SUDO_UID='$bad': stays root" "^pm peer uid=0\$"
+	done
+	stop "$m"
+	stop "$ml"
+}
+if [ "${2:-}" = sudo ]; then	# this run is only for the part that needs root
+	sudo_tests
+	exit $fail
+fi
+
 # ---------------------------------------------------------------- KDE
 mock session pm ss
 m=$mock_pid
@@ -127,24 +168,46 @@ hasnt "-i: ScreenSaver bleibt unberuehrt" "^ss "
 
 # no argument at all: at a terminal the guide appears, the lock is taken all the
 # same; elsewhere (scripts, services) caffeinate stays silent
-at_tty() {	# run caffeinate without arguments on a terminal, print what it wrote
-	timeout 20 python3 -c '
+at_tty() {	# run caffeinate with these arguments on a terminal, print what it wrote
+	# it gets 3 s (TTY_SECONDS); what still runs then is interrupted like with Ctrl+C
+	timeout 30 python3 -c '
 import os, pty, select, signal, sys, time
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[1], sys.argv[1:2])
+    if "TTY_PATH" in os.environ:	# a PATH for caffeinate alone
+        os.environ["PATH"] = os.environ["TTY_PATH"]
+    os.execv(sys.argv[1], sys.argv[1:])
 out = b""
-end = time.time() + 3
+status = None
+end = time.time() + float(os.environ.get("TTY_SECONDS", "3"))
 while time.time() < end:
     if select.select([fd], [], [], 0.1)[0]:
         try:
             out += os.read(fd, 4096)
         except OSError:
             break
-os.kill(pid, signal.SIGINT)
-os.waitpid(pid, 0)
+    done, got = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = got
+        while select.select([fd], [], [], 0.1)[0]:
+            try:
+                more = os.read(fd, 4096)
+            except OSError:
+                break
+            if not more:
+                break
+            out += more
+        break
+if status is None:
+    try:
+        os.kill(pid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
+    status = os.waitpid(pid, 0)[1]
 sys.stdout.write(out.decode(errors="replace").replace("\r", ""))
-' "$C"
+code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
+sys.stdout.write("status=%d\n" % code)	# not waitstatus_to_exitcode: Python 3.6 lacks it
+' "${TTY_PROG:-$C}" "$@"
 }
 : > "$LOG"
 out=$(at_tty)
@@ -273,6 +336,28 @@ has "GNOME -d: SessionManager, Flag idle" "^gsm .* Inhibit .* flags=8 "
 check "GNOME: beide freigegeben" 2 "$(lines ' Uninhibit ')"
 stop "$m"
 
+# GNOME only stops counting down to suspend while the screen is not locked, so
+# -d takes the lock of -i there as well. The screen itself belongs to the
+# ScreenSaver proxy of the settings daemon
+: > "$LOG"
+mock session ss gsm
+m=$mock_pid
+"$C" -d -t 1
+has "GNOME -d: the screen through ScreenSaver" "^ss .* Inhibit "
+has "GNOME -d: suspend as well" "^gsm .* Inhibit .* flags=4 "
+check "GNOME -d: both given back" 2 "$(lines ' Un[Ii]nhibit ')"
+: > "$LOG"
+"$C" -u -t 1
+hasnt "GNOME -u: only the screen, for its few seconds" "^gsm "
+stop "$m"
+
+: > "$LOG"
+mock session ss
+m=$mock_pid
+"$C" -d -t 1
+check "elsewhere -d: one lock" 1 "$(lines ' Inhibit ')"
+stop "$m"
+
 : > "$LOG"
 mock session ss-broken gsm
 m=$mock_pid
@@ -326,6 +411,105 @@ sleep 0.5
 hasnt "-u -l: the lid lock stays" "released sleep:handle-lid-switch"
 kill -TERM "$cpid"
 wait "$cpid" 2>/dev/null
+
+# ---------------------------------------------------------------- rights: the password
+# a system bus that refuses the lock stands for SSH or a server without polkit; a
+# stand-in sudo runs the same caffeinate against a bus that grants it
+if [ "$(id -u)" != 0 ]; then
+	start_bus denied
+	denied="unix:path=$T/denied"
+	mock denied login1-denied
+	md=$mock_pid
+	mkdir "$T/sudo" "$T/doas"
+	for tool in sudo doas; do
+		cat > "$T/$tool/$tool" <<-EOF
+		#!/bin/sh
+		echo "$tool \$*" >> "$LOG"
+		[ -t 0 ] || cat >/dev/null	# real sudo passes its input on to a pty
+		[ -e "$T/wrong-password" ] && exit 1
+		shift	# the "--"
+		DBUS_SYSTEM_BUS_ADDRESS="unix:path=$T/system" exec "\$@"
+		EOF
+		chmod +x "$T/$tool/$tool"
+	done
+	who="$(id -u):$(id -g)"
+	ask() {	# tool directory, arguments for caffeinate
+		tool=$1
+		shift
+		PATH="$T/$tool:$PATH" DBUS_SYSTEM_BUS_ADDRESS=$denied at_tty "$@"
+	}
+
+	: > "$LOG"
+	out=$(ask sudo -l -t 1)
+	has "refused, no command: sudo takes over" "^sudo -- .* --for $who -l -t 1\$"
+	has "refused, no command: the lock, as root" "^login1 Inhibit what=sleep:handle-lid-switch "
+	check "refused, no command: exit 0" 1 "$(echo "$out" | grep -c '^status=0$')"
+	check "refused, no command: says why it asks" 1 "$(echo "$out" | grep -c 'Administratorrechte')"
+
+	: > "$LOG"
+	out=$(ask sudo -l sh -c 'echo IN; exit 7')
+	has "refused, with command: sudo holds" "^sudo -- .* --for $who --hold [0-9]* -l\$"
+	check "refused, with command: the command ran" 1 "$(echo "$out" | grep -c '^IN$')"
+	check "refused, with command: its exit status" 1 "$(echo "$out" | grep -c '^status=7$')"
+	has "refused, with command: the lock was taken" "^login1 Inhibit what=sleep:handle-lid-switch .* on behalf of Process ID "
+	has "refused, with command: released after it" "^login1 released sleep:handle-lid-switch\$"
+
+	# the lock is held before the command starts, and for as long as it runs
+	: > "$LOG"
+	out=$(ask sudo -l sh -c "grep -c '^login1 Inhibit ' '$LOG'; sleep 0.5; grep -c '^login1 released' '$LOG'")
+	check "with command: locked before it starts, held while it runs" "1 0" \
+		"$(echo "$out" | head -n 3 | grep -v Administrator | tr '\n' ' ' | sed 's/ $//')"
+
+	# a command in a pipeline: what is meant for it must not end up in sudo
+	: > "$LOG"
+	out=$(TTY_PROG=/bin/sh ask sudo -c "echo DATA | '$C' -l cat")
+	check "piped input: sudo is asked" 1 "$(lines '^sudo -- .* --hold ')"
+	check "piped input: all of it reaches the command" 1 "$(echo "$out" | grep -c '^DATA$')"
+
+	: > "$LOG"
+	out=$(ask sudo -s -u -t 30 sh -c 'exit 0')
+	has "options reach the holder" "^sudo -- .* --hold [0-9]* -s -u -t 30\$"
+
+	: > "$LOG"
+	: > "$T/wrong-password"
+	out=$(ask sudo -l sh -c 'echo IN')
+	rm -f "$T/wrong-password"
+	check "wrong password: the command runs all the same" 1 "$(echo "$out" | grep -c '^IN$')"
+	check "wrong password: says what is missing" 1 "$(echo "$out" | grep -c 'Failed to create PreventLidSleep assertion')"
+
+	# no terminal, nobody to ask
+	: > "$LOG"
+	out=$(PATH="$T/sudo:$PATH" DBUS_SYSTEM_BUS_ADDRESS=$denied "$C" -l -t 1 2>&1)
+	check "refused without terminal: exit 1" 1 "$?"
+	hasnt "refused without terminal: no sudo" "^sudo "
+
+	# nothing refused, nothing asked
+	: > "$LOG"
+	out=$(PATH="$T/sudo:$PATH" at_tty -l -t 1)
+	hasnt "granted: no sudo" "^sudo "
+	has "granted: the lock" "^login1 Inhibit what=sleep:handle-lid-switch "
+
+	# without sudo, doas does it
+	: > "$LOG"
+	out=$(TTY_PATH="$T/doas" DBUS_SYSTEM_BUS_ADDRESS=$denied at_tty -l -t 1)
+	has "no sudo: doas" "^doas -- .* --for $who -l -t 1\$"
+	stop "$md"
+
+	# logind cannot ask polkit: no answer at all, or polkit does not start.
+	# root does not need it, so the password helps there too
+	for service in login1-mute login1-nopolkit; do
+		: > "$LOG"
+		mock denied "$service"
+		md=$mock_pid
+		# the answer is waited for 5 s: longer than at_tty's 3 s
+		out=$(TTY_SECONDS=9 ask sudo -l -t 1)
+		has "$service: sudo is asked" "^sudo -- .* --for $who -l -t 1\$"
+		has "$service: the lock, as root" "^login1 Inhibit what=sleep:handle-lid-switch "
+		stop "$md"
+	done
+else
+	echo "skip password prompt: needs a normal user"
+fi
 
 # ---------------------------------------------------------------- ignored signals (nohup)
 : > "$LOG"
@@ -572,5 +756,14 @@ stop "$m"
 out=$(DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent "$C" -s -t 1 2>&1)
 check "-s ohne System-Bus: Exit 1" 1 "$?"
 check "-s ohne System-Bus: Meldung" "Failed to create PreventSystemSleep assertion" "$(echo "$out" | tail -n 1)"
+
+# ---------------------------------------------------------------- sudo caffeinate (see sudo_tests)
+if [ "$(id -u)" = 0 ]; then
+	sudo_tests
+elif unshare --map-root-user --map-auto true 2>/dev/null; then
+	unshare --map-root-user --map-auto sh "$0" "$C" sudo || fail=1
+else
+	echo "skip sudo: needs root, or a user namespace with more than one user"
+fi
 
 exit $fail

@@ -159,15 +159,14 @@ logind-Inhibitor
 Am Netz ist der Rechner, wenn eine Stromquelle online meldet oder kein
 Akku entlaedt; ein USB-C-Port, der selbst ein Geraet speist, zaehlt nicht.
 Die Sperre braucht die Erlaubnis von logind (polkit); ohne lokale Sitzung,
-etwa ueber SSH, haben sie in der Standardeinstellung nur Administratoren.
+etwa ueber SSH, haben sie in der Standardeinstellung nur Administratoren
+(siehe RECHTE).
 .TP
 .B \-l
 logind-Inhibitor
 .IR sleep:handle\-lid\-switch ,
 unabhaengig von der Stromquelle. Der zweite Teil wird in der
-Standardeinstellung nur lokalen Sitzungen erlaubt, ueber SSH schlaegt
-.B \-l
-fehl.
+Standardeinstellung nur lokalen Sitzungen erlaubt (siehe RECHTE).
 .PP
 Ohne Session-Bus (TTY, SSH) oder ohne passenden Desktop-Dienst wird der
 logind-Inhibitor
@@ -201,6 +200,35 @@ versucht es dann jede Minute erneut und meldet, wenn sie wieder da ist.
 .PP
 D-Bus und X11 werden direkt auf dem Socket gesprochen; ausser der libc wird
 keine Bibliothek gebraucht.
+.SH RECHTE
+In der eigenen Sitzung am Rechner sind keine besonderen Rechte noetig. Wird
+eine Sperre verweigert
+.RB ( \-l
+oder
+.B \-s
+ueber SSH, jede Sperre ohne polkit) und ist ein Terminal da, fragt
+.B caffeinate
+ueber
+.BR sudo (8),
+sonst
+.BR doas (1),
+nach dem Passwort. Ein command laeuft dabei unter dem aufrufenden Nutzer; die
+Sperren haelt ein zweites
+.B caffeinate
+als root, noch bevor das command beginnt und bis es endet. Ein- und Ausgabe
+des commands duerfen dabei Pipes sein. Ohne Terminal, mit umgeleiteter
+Fehlerausgabe und als Hintergrundjob wird nicht gefragt.
+.PP
+Als root mit
+.BR sudo ,
+.BR su ,
+.B doas
+oder
+.B pkexec
+gestartet, fragt
+.B caffeinate
+die Desktop-Dienste als der aufrufende Nutzer. Ein command laeuft dann als
+root.
 .SH WINDOWS
 Die Windows-Fassung
 .RB ( caffeinate.exe ,
@@ -303,6 +331,10 @@ Installer haelt es ebenfalls nicht auf. Installation,
 Schritt-fuer-Schritt-Anleitung und Fehlersuche stehen in der README des
 Projekts.
 .SH UMGEBUNG
+.TP
+.B SUDO_UID, SUDO_GID
+Als root: wessen Session-Bus gemeint ist. Ohne sie zaehlt die Anmelde-uid
+des Prozesses.
 .TP
 .B CAFFEINATE_DEBUG
 Ist sie gesetzt (und nicht 0), wird jeder Schritt auf stderr

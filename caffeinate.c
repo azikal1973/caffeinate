@@ -99,6 +99,8 @@
  *
  *   caffeinate.h         assertion types, usage, guide, option parsing (shared
  *                        with the Windows version, caffeinate_win.c)
+ *   Rights               what happens when a lock takes root: the password
+ *                        prompt, and whose desktop root speaks for
  *   Assertions           backend tables, per-assertion state
  *   Helpers              time, UTF-8, fd hygiene
  *   D-Bus                wire format, connection, authentication, call()
@@ -135,8 +137,10 @@
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -285,7 +289,8 @@ static bool inflight_hit;		/* ... and whether that happened */
 static char last_sender[64];		/* sender of the last reply (unique bus name) */
 static char details[160];		/* the "why" text services show in their lock lists */
 static char reason[256];		/* why the last call failed, set by fail() */
-static enum { E_OTHER, E_ABSENT, E_DENIED } failure;	/* ... and what kind of failure it was */
+static enum { E_OTHER, E_ABSENT, E_DENIED, E_SILENT } failure;	/* ... and what kind of failure it was */
+static bool lock_denied;	/* logind refused a lock for lack of rights */
 
 /* ---------------------------------------------------------------- Helpers */
 
@@ -985,6 +990,8 @@ static bool call(struct bus *b, bool autostart, const char *dest, const char *pa
 		int r = now_ms() < deadline ? bus_next(b, deadline, &m) : 0;
 
 		if (r <= 0) {
+			if (!r)
+				failure = E_SILENT;
 			fail("%s.%s: %s", iface, member, r ? "Verbindung getrennt" : "keine Antwort");
 			return false;
 		}
@@ -1001,10 +1008,14 @@ static bool call(struct bus *b, bool autostart, const char *dest, const char *pa
 		size_t off = 0;
 		const char *text = m.sig && m.sig[0] == 's' ? body_str(&m, &off) : NULL;
 
-		if (m.error && (!strcmp(m.error, DBUS_NAME ".Error.ServiceUnknown") ||
-		                !strcmp(m.error, DBUS_NAME ".Error.NameHasNoOwner")))
+		if (text && strstr(text, "org.freedesktop.PolicyKit1"))
+			failure = E_DENIED;	/* polkit cannot be asked */
+		else if (m.error && (!strcmp(m.error, DBUS_NAME ".Error.ServiceUnknown") ||
+		                     !strcmp(m.error, DBUS_NAME ".Error.NameHasNoOwner")))
 			failure = E_ABSENT;	/* there is no such service */
-		else if (m.error && !strcmp(m.error, DBUS_NAME ".Error.AccessDenied"))
+		else if (m.error && (!strcmp(m.error, DBUS_NAME ".Error.AccessDenied") ||
+		                     /* polkit would want a password */
+		                     !strcmp(m.error, DBUS_NAME ".Error.InteractiveAuthorizationRequired")))
 			failure = E_DENIED;
 		fail("%s.%s: %s", iface, member, text ? text : m.error ? m.error : "Fehler");
 	} else if (want) {
@@ -1201,16 +1212,11 @@ fail:
  * Also subscribes to NameOwnerChanged for every backend name. That is how the
  * program learns that a desktop service stopped, started or restarted.
  */
-static struct bus *get_user_bus(void)
+/* Connect to the session bus named by the environment, else to the usual socket */
+static bool join_user_bus(struct bus *b)
 {
-	static const struct backend *const lists[] = { display_backends, system_backends };
-	struct bus *b = &user_bus;
 	const char *env = getenv("DBUS_SESSION_BUS_ADDRESS");
 	bool ok = false;
-
-	if (b->tried)
-		return b->fd >= 0 ? b : NULL;
-	b->tried = true;
 
 	if (env && *env)
 		ok = bus_open(b, addr_connect(env));
@@ -1226,7 +1232,105 @@ static struct bus *get_user_bus(void)
 		if (n > 0 && (size_t)n < sizeof path)
 			ok = bus_open(b, unix_connect(path, (size_t)n, false));
 	}
-	if (!ok) {
+	return ok;
+}
+
+/* A user or group id and nothing else; (uid_t)-1 stands for "none" */
+static bool parse_id(const char *s, unsigned long *id)
+{
+	char *end;
+
+	if (!isdigit((unsigned char)*s))
+		return false;
+	errno = 0;
+	*id = strtoul(s, &end, 10);
+	return !errno && !*end && *id < (uid_t)-1;
+}
+
+static uid_t for_uid;	/* --for, see the section Rights; 0 = not given */
+static gid_t for_gid;
+
+/*
+ * Running as root on somebody's behalf? The desktop services live on the
+ * session bus of that user, and the bus lets nobody else in. Who it is says
+ * --for, else sudo's SUDO_UID, else the login uid of the audit system, which
+ * survives su, doas and pkexec.
+ */
+static bool caller(uid_t *uid, gid_t *gid)
+{
+	const char *u = getenv("SUDO_UID"), *g = getenv("SUDO_GID");
+	unsigned long id, group;
+	char buf[32], path[64];
+	struct stat st;
+
+	if (geteuid() != 0)
+		return false;
+	if (for_uid) {
+		*uid = for_uid;
+		*gid = for_gid;
+		return true;
+	}
+	if (u) {
+		if (!parse_id(u, &id) || !id || !g || !parse_id(g, &group))
+			return false;
+		*uid = (uid_t)id;
+		*gid = (gid_t)group;
+		return true;
+	}
+	int fd = open("/proc/self/loginuid", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+	if (!parse_id(buf, &id) || !id)
+		return false;
+	/* the group that goes with the user: that of the runtime directory */
+	snprintf(path, sizeof path, "/run/user/%lu", id);
+	if (stat(path, &st) != 0 || st.st_uid != (uid_t)id)
+		return false;
+	*uid = (uid_t)id;
+	*gid = st.st_gid;
+	return true;
+}
+
+/*
+ * Connect with the effective ids of that user: the bus checks them when the
+ * connection is made. The logind locks stay root's.
+ */
+static bool join_as(struct bus *b, uid_t uid, gid_t gid)
+{
+	gid_t own = getegid();
+	int death_sig = 0;
+	bool ok = false;
+
+	/* changing ids clears PDEATHSIG, our fallback before Linux 5.3 */
+	prctl(PR_GET_PDEATHSIG, &death_sig);
+	if (setegid(gid) == 0 && seteuid(uid) == 0)
+		ok = join_user_bus(b);
+	if (seteuid(0) != 0 || setegid(own) != 0) {
+		perror(NAME ": seteuid");
+		_exit(EXIT_FAILURE);
+	}
+	if (death_sig)
+		prctl(PR_SET_PDEATHSIG, death_sig);
+	return ok;
+}
+
+static struct bus *get_user_bus(void)
+{
+	static const struct backend *const lists[] = { display_backends, system_backends };
+	struct bus *b = &user_bus;
+	uid_t uid;
+	gid_t gid;
+
+	if (b->tried)
+		return b->fd >= 0 ? b : NULL;
+	b->tried = true;
+
+	if (!(caller(&uid, &gid) ? join_as(b, uid, gid) : join_user_bus(b))) {
 		DBG("Session-Bus: nicht erreichbar");
 		return NULL;
 	}
@@ -1300,6 +1404,8 @@ static int logind_inhibit(const char *what)
 		}
 		/* report the cause given by the manager that exists - not that the
 		 * other one is missing. Without polkit, logind refuses everyone but root. */
+		/* no answer: logind waits for a polkit that is stuck. root needs none */
+		lock_denied |= failure == E_DENIED || failure == E_SILENT;
 		if (failure != E_ABSENT && !*why)
 			snprintf(why, sizeof why, "%s%s", reason,
 			         failure == E_DENIED ? " (polkit fehlt oder erlaubt die Sperre nicht)" : "");
@@ -1857,12 +1963,30 @@ static void release_all(void)
 	bus_kill(&sys_bus);
 }
 
+/* Is a session manager of the GNOME kind running (GNOME, Cinnamon, MATE)? */
+static bool gnome_session(void)
+{
+	struct bus *b = get_user_bus();
+	uint32_t owned = 0;
+
+	return b && call(b, false, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", 'b', &owned, "s",
+	                 "org.gnome.SessionManager") && owned;
+}
+
 /*
  * Like createAssertions() in Apple's source: create the requested assertions in
  * type order. false = failure; the caller then exits with status 1.
  */
-static bool create_assertions(const bool want[A_COUNT], long timeout)
+static bool create_assertions(const bool asked[A_COUNT], long timeout, bool report)
 {
+	bool want[A_COUNT];
+
+	memcpy(want, asked, sizeof want);
+	/* A display kept on keeps the machine awake, as on the Mac. GNOME does that
+	 * only while its screen is not locked: -d takes the lock of -i there too */
+	if (want[A_DISPLAY] && gnome_session())
+		want[A_IDLE] = true;
+
 	for (int i = 0; i < A_COUNT; i++) {
 		if (!want[i])
 			continue;
@@ -1871,9 +1995,10 @@ static bool create_assertions(const bool want[A_COUNT], long timeout)
 		if (!create_one(i, true)) {
 			/* mark it active so a half-created lock (e.g. -s) is released cleanly */
 			as[i].active = true;
-			if (*reason && !debug)
+			if (report && *reason && !debug)
 				fprintf(stderr, NAME ": %s\n", reason);
-			fprintf(stderr, "Failed to create %s assertion\n", type_name[i]);
+			if (report)
+				fprintf(stderr, "Failed to create %s assertion\n", type_name[i]);
 			return false;
 		}
 		as[i].active = true;
@@ -2055,6 +2180,223 @@ static void watch_signal(sigset_t *mask, int sig)
 		sigaddset(mask, sig);
 }
 
+/* ---------------------------------------------------------------- Rights */
+
+/*
+ * logind gives -l and -s to local sessions only, and without polkit no lock at
+ * all to anyone but root: over SSH and on a bare server they are refused. At a
+ * terminal caffeinate then asks for the password, through sudo (or doas):
+ *
+ *   without a command  sudo takes over the whole run
+ *   with a command     the command stays the user's. A second caffeinate,
+ *                      started through sudo, takes the locks, goes to the
+ *                      background and holds them until this process - which
+ *                      becomes the command - has ended. It holds them before
+ *                      the command starts.
+ *
+ * Both are told who called (--for UID:GID), the second one also whom to wait
+ * for (--hold PID). These two are ours alone and not in the usage.
+ */
+#define FOR_ARG         "--for"
+#define HOLD_ARG        "--hold"
+
+static const char *const elevators[] = { "sudo", "doas" };
+
+/*
+ * Is there someone at the terminal who can type a password? stderr has to show
+ * it, and we must not be a background job. stdin and stdout may well be pipes:
+ * sudo reads the password from the terminal itself.
+ */
+static bool may_ask(void)
+{
+	if (geteuid() == 0 || !isatty(STDERR_FILENO))
+		return false;
+	int tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);	/* none for cron, services */
+	if (tty < 0)
+		return false;
+	bool foreground = tcgetpgrp(tty) == getpgrp();
+	close(tty);
+	return foreground;
+}
+
+/*
+ * Would a lock be refused? Every lock is taken quietly and given back at once,
+ * before anything has started.
+ */
+static bool would_be_refused(const struct options *o)
+{
+	lock_denied = false;
+	snprintf(details, sizeof details, "caffeinate asserting");
+	/* -s on battery takes its lock only later, on mains */
+	if (create_assertions(o->want, o->timeout, false) && o->want[A_SYSTEM] && as[A_SYSTEM].fd < 0) {
+		int fd = logind_inhibit("sleep");
+		if (fd >= 0)
+			close(fd);
+	}
+	release_all();
+	/* the real run connects again */
+	user_bus.tried = sys_bus.tried = false;
+	refresh_at = FOREVER;
+	retry = false;
+	return lock_denied;
+}
+
+/*
+ * Run "sudo -- caffeinate --for UID:GID" with more arguments behind it. Returns
+ * only if that could not be started.
+ */
+static void elevate(char *const more[], int count)
+{
+	char self[PATH_MAX], who[64];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+	char **args = calloc((size_t)count + 6, sizeof *args);
+
+	if (n <= 0 || !args) {
+		free(args);
+		return;
+	}
+	self[n] = '\0';
+	snprintf(who, sizeof who, "%lu:%lu", (unsigned long)getuid(), (unsigned long)getgid());
+	args[1] = "--";
+	args[2] = self;
+	args[3] = FOR_ARG;
+	args[4] = who;
+	for (int i = 0; i < count; i++)
+		args[5 + i] = more[i];
+	fprintf(stderr, NAME ": dafür braucht es Administratorrechte\n");
+	for (size_t i = 0; i < sizeof elevators / sizeof *elevators; i++) {
+		args[0] = (char *)elevators[i];
+		execvp(args[0], args);
+		if (errno != ENOENT)
+			break;
+	}
+	perror(args[0]);
+	free(args);
+}
+
+/*
+ * With a command: have the locks taken and held as root. True once they are;
+ * false if the password was not given or the locks could not be taken.
+ */
+static bool hold_as_root(const struct options *o)
+{
+	static const char *const flag[A_COUNT] = { "-i", "-d", "-s", "-l", "-u", "-m" };
+	char pid[32], timeout[32];
+	char *more[A_COUNT + 4];
+	int count = 0, status;
+
+	snprintf(pid, sizeof pid, "%ld", (long)getpid());
+	more[count++] = HOLD_ARG;
+	more[count++] = pid;
+	for (int i = 0; i < A_COUNT; i++)
+		if (o->want[i])
+			more[count++] = (char *)flag[i];
+	if (o->timeout) {
+		snprintf(timeout, sizeof timeout, "%ld", o->timeout);
+		more[count++] = "-t";
+		more[count++] = timeout;
+	}
+
+	pid_t child = fork();
+	if (child == 0) {
+		/* stdin and stdout are the command's: sudo would hand what comes in on to
+		 * a terminal of its own and read it away. The password it takes from
+		 * /dev/tty. */
+		int null = open("/dev/null", O_RDWR);
+		if (null >= 0) {
+			dup2(null, STDIN_FILENO);
+			dup2(null, STDOUT_FILENO);
+			if (null > STDERR_FILENO)
+				close(null);
+		}
+		elevate(more, count);
+		_exit(127);
+	}
+	if (child < 0)
+		return false;
+	while (waitpid(child, &status, 0) < 0)
+		if (errno != EINTR)
+			return false;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/*
+ * --hold, once the locks are taken: go on in the background, so that sudo
+ * returns and the command can start. The new session has no terminal that
+ * could hang it up.
+ */
+static bool detach(void)
+{
+	int ready[2];
+	char c = 0;
+
+	if (pipe(ready) < 0)
+		return false;
+	switch (fork()) {
+	case -1:
+		return false;
+	case 0:
+		break;
+	default:
+		close(ready[1]);
+		_exit(read(ready[0], &c, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+	}
+	close(ready[0]);
+	setsid();
+	int null = open("/dev/null", O_RDWR);
+	if (null >= 0) {
+		dup2(null, STDIN_FILENO);
+		dup2(null, STDOUT_FILENO);
+		dup2(null, STDERR_FILENO);
+		if (null > STDERR_FILENO)
+			close(null);
+	}
+	bool told = write(ready[1], &c, 1) == 1;
+	close(ready[1]);
+	return told;
+}
+
+/* Take the two internal arguments off the command line, if they are there */
+static pid_t internal_args(int *argc, char ***argv)
+{
+	pid_t hold = 0;
+
+	if (*argc > 2 && !strcmp((*argv)[1], FOR_ARG)) {
+		char *who = (*argv)[2], *colon = strchr(who, ':');
+		unsigned long uid, gid;
+
+		if (colon) {
+			*colon = '\0';
+			if (parse_id(who, &uid) && parse_id(colon + 1, &gid)) {
+				for_uid = (uid_t)uid;
+				for_gid = (gid_t)gid;
+			}
+		}
+		(*argv)[2] = (*argv)[0];
+		*argv += 2;
+		*argc -= 2;
+	}
+	if (*argc > 2 && !strcmp((*argv)[1], HOLD_ARG)) {
+		unsigned long pid;
+
+		if (parse_id((*argv)[2], &pid))
+			hold = (pid_t)pid;
+		(*argv)[2] = (*argv)[0];
+		*argv += 2;
+		*argc -= 2;
+	}
+	return hold;
+}
+
+/* Become the command; only returns by ending the process */
+static _Noreturn void exec_command(char **argv)
+{
+	execvp(*argv, argv);
+	int saved_errno = errno;
+	perror(*argv);
+	_exit(saved_errno == ENOENT ? 127 : 126);
+}
+
 /* ---------------------------------------------------------------- main */
 
 /*
@@ -2091,12 +2433,27 @@ int main(int argc, char **argv)
 	for (int i = 0; i < A_COUNT; i++)
 		as[i].fd = as[i].xfd = -1;
 
+	pid_t hold = internal_args(&argc, &argv);
+	if (hold)
+		signal(SIGHUP, SIG_IGN);	/* sudo's terminal goes away */
 	int status = parse_options(argc, argv, &opt);
 	if (status >= 0)
 		return status;
+	if (hold) {
+		opt.waitforpid = hold;
+		opt.cmd = argc;
+	}
 
 	const bool *want = opt.want;
 	long timeout = opt.timeout, waitforpid = opt.waitforpid;
+
+	if (!hold && may_ask() && would_be_refused(&opt)) {
+		if (argc - opt.cmd <= 0)
+			elevate(argv + 1, argc - 1);	/* returns only on failure */
+		else if (hold_as_root(&opt))
+			exec_command(argv + opt.cmd);
+		/* no rights: go on as far as we get, the command runs all the same */
+	}
 
 	/* the signals that end caffeinate are read from a signalfd in the event loop */
 	sigset_t mask, oldmask;
@@ -2126,10 +2483,7 @@ int main(int argc, char **argv)
 			perror(NAME ": fork");
 			/* fall through */
 		default:
-			execvp(*argv, argv);
-			int saved_errno = errno;
-			perror(*argv);
-			_exit(saved_errno == ENOENT ? 127 : 126);
+			exec_command(argv);
 		}
 
 		/* child: keep only the pidfd; SIGINT and SIGQUIT from the terminal are
@@ -2189,7 +2543,7 @@ int main(int argc, char **argv)
 
 	/* details[] travels over D-Bus and has to be valid UTF-8 */
 	utf8_sanitize(details);
-	if (!create_assertions(want, timeout)) {
+	if (!create_assertions(want, timeout, true) || (hold && !detach())) {
 		release_all();
 		return EXIT_FAILURE;
 	}
@@ -2223,7 +2577,11 @@ int main(int argc, char **argv)
 				next = as[i].expires;
 		}
 		if (as[A_SYSTEM].active) {
-			update_system_assertion();
+			static bool reported;	/* once; tried again every AC_POLL_MS */
+			bool ok = update_system_assertion();
+			if (!ok && !reported)
+				fprintf(stderr, NAME ": %s: %s\n", type_name[A_SYSTEM], reason);
+			reported = !ok;
 			if (next == FOREVER || now + AC_POLL_MS < next)
 				next = now + AC_POLL_MS;
 		}

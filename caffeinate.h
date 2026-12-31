@@ -95,6 +95,7 @@ static const char help_text[] =
 	"Neustart durch einen Administrator oder ein Installationsprogramm.\n"
 #else
 	"Nie gesperrt: Herunterfahren, Neustart, Abmelden, Sperren von Hand.\n"
+	"Fehlen die Rechte (-l oder -s über SSH), fragt caffeinate nach dem Passwort.\n"
 #endif
 	"\n"
 	"Beispiele:\n"
