@@ -1,7 +1,7 @@
 /*
  * caffeinate_win.c - macOS caffeinate(8) for Windows
  *
- *   caffeinate [-dirsu] [-t timeout] [-w Process ID] [command arguments...]
+ *   caffeinate [-dilrsu] [-t timeout] [-w Process ID] [command arguments...]
  *
  * WHAT IT DOES
  *
@@ -13,7 +13,8 @@
  *
  *   -i  PreventUserIdleSystemSleep   -> PowerRequestSystemRequired
  *   -d  PreventUserIdleDisplaySleep  -> PowerRequestDisplayRequired: the
- *                                       screen stays on
+ *                                       screen stays on; SystemRequired too,
+ *                                       as on the Mac and on Linux
  *   -s  PreventSystemSleep (AC only) -> PowerRequestSystemRequired, set only
  *                                       while on mains power
  *   -u  UserIsActive                 -> one injected input event (resets the
@@ -21,8 +22,11 @@
  *                                       the same as -d
  *   -m  PreventDiskIdle              -> no counterpart; accepted, does nothing
  *
- * and one that Apple's tool does not have:
+ * and two that Apple's tool does not have:
  *
+ *   -l  PreventLidSleep              -> PowerRequestSystemRequired, and the
+ *                                       power scheme set to "lid: do nothing,
+ *                                       sleep: never" while caffeinate runs
  *   -r  PreventUpdateRestart         -> pauses Windows Update and keeps its
  *                                       active hours around the current time,
  *                                       so that it neither installs updates
@@ -35,24 +39,24 @@
  *    the handle closes - at the latest when the process ends, even when it
  *    is killed. Correctness does not depend on cleanup code.
  *
- * 2. -r is turned into a lease although Windows offers none.
- *    Windows Update has no API to hold off a restart, only settings in
- *    HKLM, which outlive the process. Three things give them lease
- *    semantics (details in the section Windows Update):
- *      - the pause expires on its own, PAUSE_HOURS after the last renewal
- *      - the previous values are saved before the first change and put
- *        back when the lease ends, or by the next caffeinate -r if this
- *        one was killed
- *      - of several caffeinate -r, only the owner of a named mutex touches
- *        the registry; Windows hands the mutex to the next one waiting when
- *        the owner ends, even when it is killed
+ * 2. -r and -l are turned into leases although Windows offers none.
+ *    Neither Windows Update nor the lid has a lock a process could hold, only
+ *    settings, which outlive the process. Three things give them lease
+ *    semantics (details in the section Leases):
+ *      - the previous values are saved before the first change and put back
+ *        when the lease ends, or by a later caffeinate if this one was killed
+ *      - of several caffeinate, only the owner of a named mutex touches the
+ *        settings; Windows hands the mutex to the next one waiting when the
+ *        owner ends, even when it is killed
+ *      - what a killed caffeinate leaves behind does not stay: the pause of
+ *        -r expires on its own, and -l starts a guard process
  *
  * 3. One thread, one wait (reactor).
  *    main() waits in MsgWaitForMultipleObjects on an event that the console
  *    handler sets (Ctrl+C, window closed), on the watched process (-w, or
- *    the command), on the lease mutex while another caffeinate owns it, and
+ *    the command), on a lease mutex while another caffeinate owns it, and
  *    on window messages (session end). All timers - -t, per-assertion
- *    expiry, the AC check for -s, the lease renewal - are absolute
+ *    expiry, the AC check for -s, the lease renewals - are absolute
  *    GetTickCount64() deadlines from which the wait timeout is derived. The
  *    console handler runs on a thread of its own, but only sets the event.
  *
@@ -76,8 +80,8 @@
  *
  *   Assertions           per-assertion state
  *   Helpers              time, messages, error texts
- *   Power requests       create_one() and friends for -i -d -s -u
- *   Windows Update       the -r lease
+ *   Power requests       create_one() and friends for -i -d -s -l -u
+ *   Leases               -r and -l: settings, record, mutex, guard
  *   Command              command line tail, program lookup, start
  *   main                 options, console events, event loop
  *
@@ -89,6 +93,7 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <powrprof.h>
 #include <sddl.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -265,15 +270,26 @@ static void simulate_user_activity(void)
 	SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
 }
 
-/* Put a's request in force (on = true) or suspend it; false with reason set on failure */
-static bool request_set(struct assertion *a, bool on)
+/* One type of the request: set it (on = true) or clear it; false with reason set on failure */
+static bool request_type(HANDLE req, POWER_REQUEST_TYPE type, bool on)
 {
-	if (on ? PowerSetRequest(a->req, a->type) : PowerClearRequest(a->req, a->type)) {
-		a->set = on;
+	if (on ? PowerSetRequest(req, type) : PowerClearRequest(req, type))
 		return true;
-	}
 	fail("%s: %s", on ? "PowerSetRequest" : "PowerClearRequest", win_error(GetLastError()));
 	return false;
+}
+
+/*
+ * Put a's request in force (on = true) or suspend it. A display request keeps
+ * the machine awake as well, as Apple's does.
+ */
+static bool request_set(struct assertion *a, bool on)
+{
+	if (!request_type(a->req, a->type, on) ||
+	    (a->type == PowerRequestDisplayRequired && !request_type(a->req, PowerRequestSystemRequired, on)))
+		return false;
+	a->set = on;
+	return true;
 }
 
 /*
@@ -335,7 +351,7 @@ static void release_one(int type)
 		return;
 	if (a->req) {
 		if (a->set)
-			PowerClearRequest(a->req, a->type);
+			request_set(a, false);
 		CloseHandle(a->req);
 	}
 	a->req = NULL;
@@ -343,12 +359,14 @@ static void release_one(int type)
 	DBG("%s freigegeben", type_name[type]);
 }
 
-/* ---------------------------------------------------------------- Windows Update */
+/* ---------------------------------------------------------------- Leases: -r and -l */
 
 /*
- * -r: hold off restarts by Windows Update. There is no lock for that, only
- * settings in HKLM, and it takes two of them to cover both ways a restart
- * comes about:
+ * -r and -l have no lock to take: they change settings, which outlive the
+ * process. Both treat that as a lease with an expiry and a record.
+ *
+ *   -r holds off restarts by Windows Update. It takes two settings in HKLM to
+ *   cover both ways a restart comes about:
  *
  *   pause         The pause from Settings > Windows Update, up to
  *                 PAUSE_HOURS ahead and renewed every RENEW_MS. No new
@@ -362,70 +380,120 @@ static void release_one(int type)
  *                 ahead (Windows allows 18 at most), renewed with the pause,
  *                 so that now is never outside.
  *
- * Every change is recorded. Before caffeinate writes a value for the first
- * time, its previous value goes to ORIG_KEY; each write is announced under
- * PENDING_KEY and confirmed under WRITTEN_KEY, so that a kill at any point
- * leaves the value either untouched or known as caffeinate's. When the lease
- * ends, the values get their previous ones back, a group at a time (active
- * hours, pause), and only if every value of the group still holds what
- * caffeinate wrote; a group that someone else has changed since is left
- * alone. Such a change during the lease is noticed at the next renewal, and
- * caffeinate stops writing that group. The record survives a killed
- * caffeinate, and the next caffeinate -r gives those values back first.
+ *   -l keeps the machine running with the lid closed. A power request does not
+ *   do that, only the settings of the power scheme do: "when I close the lid:
+ *   do nothing" and "sleep after: never", on mains and on battery. The second
+ *   matters on a machine with Modern Standby, which on battery ends a power
+ *   request five minutes after that timeout. The scheme that is active is
+ *   looked at every LID_POLL_MS; after a switch to another one, the old one
+ *   gets its values back and the new one is changed.
  *
- * Several caffeinate -r share the lease through the named mutex LEASE_MUTEX:
- * its owner manages the registry, the others wait for it in the event loop.
- * When the owner ends - even when it is killed - Windows hands the mutex to
- * one of them, which takes over.
+ * Every change is recorded. Before caffeinate writes a value for the first
+ * time, its previous value goes to the Original key of the record; each write
+ * is announced under Pending and confirmed under Written, so that a kill at any
+ * point leaves the value either untouched or known as caffeinate's. When the
+ * lease ends, the values get their previous ones back, a group at a time, and
+ * only if every value of the group still holds what caffeinate wrote; a group
+ * that someone else has changed since is left alone. Such a change during the
+ * lease is noticed at the next renewal, and caffeinate stops writing that
+ * group. The record survives a killed caffeinate: the next caffeinate -r, or
+ * for -l any next caffeinate, gives those values back first. -l also starts a
+ * guard, see lid_guard_start().
+ *
+ * Several caffeinate with the same option share the lease through a named
+ * mutex: its owner manages the settings, the others wait for it in the event
+ * loop. When the owner ends - even when it is killed - Windows hands the mutex
+ * to one of them, which takes over.
  *
  * At logoff, shutdown or restart, Windows ends a console program that uses
  * user32.dll (this one does, for SendInput) without a console event. A hidden
  * window receives WM_ENDSESSION instead, in time to give the values back. It
  * also learns of a resume from sleep and of a new time or time zone, after
- * which the lease is renewed at once.
+ * which the leases are renewed at once.
  */
 
 #define PAUSE_HOURS     24
-#define RENEW_MS        (30 * 60 * 1000)
+#define RENEW_MS        (30 * 60 * 1000)	/* -r */
+#define LID_POLL_MS     5000			/* -l */
 #define POLICY_KEY      L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate"
 #define UX_KEY          L"SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings"
 #define OWN_KEY         L"SOFTWARE\\caffeinate"
-#define STORE_KEY       OWN_KEY L"\\UpdateLease"
-#define ORIG_KEY        STORE_KEY L"\\Original"
-#define WRITTEN_KEY     STORE_KEY L"\\Written"
-#define PENDING_KEY     STORE_KEY L"\\Pending"
-#define LEASE_MUTEX     L"Global\\caffeinate-update-lease"
-#define LEASE_MUTEX_SD  L"D:P(A;;GA;;;BA)(A;;GA;;;SY)"	/* only administrators and SYSTEM may open it */
-#define LEASE_NAME      "PreventUpdateRestart"
+#define UPDATE_STORE    OWN_KEY L"\\UpdateLease"	/* in HKLM */
+#define LID_STORE       OWN_KEY L"\\LidLease"		/* in HKCU: -l needs no rights */
+#define UPDATE_MUTEX    L"Global\\caffeinate-update-lease"
+#define UPDATE_MUTEX_SD L"D:P(A;;GA;;;BA)(A;;GA;;;SY)"	/* only administrators and SYSTEM may open it */
+#define LID_MUTEX       L"Global\\caffeinate-lid-lease"
+#define LID_MUTEX_SD    L"D:P(A;;GA;;;AU)(A;;GA;;;SY)"	/* the power settings are the machine's */
+#define UPDATE_NAME     "PreventUpdateRestart"
+#define GUARD_ARG       "--lid-guard"
 
-/* The values -r changes; their names are distinct, so the record uses them as they are */
-enum { V_SET_ACTIVE, V_ACTIVE_START, V_ACTIVE_END,
-       V_PAUSE_START, V_PAUSE_EXPIRY, V_FEATURE_START, V_FEATURE_END,
-       V_QUALITY_START, V_QUALITY_END, V_COUNT };
+/* The settings of the power scheme that -l changes (powercfg /aliases) */
+static const GUID sub_buttons =		/* SUB_BUTTONS */
+	{ 0x4f971e89, 0xeebd, 0x4455, { 0xa8, 0xde, 0x9e, 0x59, 0x04, 0x0e, 0x73, 0x47 } };
+static const GUID lid_action =		/* LIDACTION; 0 = do nothing */
+	{ 0x5ca83367, 0x6e45, 0x459f, { 0xa2, 0x7b, 0x47, 0x6b, 0x1d, 0x01, 0xc9, 0x36 } };
+static const GUID sub_sleep =		/* SUB_SLEEP */
+	{ 0x238c9fa8, 0x0aad, 0x41ed, { 0x83, 0xf4, 0x97, 0xbe, 0x24, 0x2c, 0x8f, 0x20 } };
+static const GUID standby_idle =	/* STANDBYIDLE, seconds; 0 = never */
+	{ 0x29f6c1db, 0x86da, 0x48c5, { 0x9f, 0xdb, 0xf2, 0xb6, 0x7b, 0x1f, 0x44, 0xda } };
 
-static const struct {
-	const wchar_t *key, *name;
-} wu_value[V_COUNT] = {
-	{ POLICY_KEY, L"SetActiveHours" },
-	{ POLICY_KEY, L"ActiveHoursStart" },
-	{ POLICY_KEY, L"ActiveHoursEnd" },
-	{ UX_KEY, L"PauseUpdatesStartTime" },
-	{ UX_KEY, L"PauseUpdatesExpiryTime" },
-	{ UX_KEY, L"PauseFeatureUpdatesStartTime" },
-	{ UX_KEY, L"PauseFeatureUpdatesEndTime" },
-	{ UX_KEY, L"PauseQualityUpdatesStartTime" },
-	{ UX_KEY, L"PauseQualityUpdatesEndTime" },
+/*
+ * A value a lease changes: a registry value in HKLM (key), or else one index of
+ * a setting in the lease's power scheme. name is what the record calls it.
+ */
+struct target {
+	const wchar_t *name;
+	const wchar_t *key;
+	const GUID *subgroup, *setting;
+	bool ac;		/* the index for mains power, else the one for battery */
 };
 
 /* Values that only work together; each group is given back as a whole */
-enum { G_ACTIVE_HOURS, G_PAUSE, G_COUNT };
-
-static const struct {
+struct group {
 	int first, last;
 	const char *what;	/* for messages */
-} wu_group[G_COUNT] = {
+};
+
+enum { V_SET_ACTIVE, V_ACTIVE_START, V_ACTIVE_END,
+       V_PAUSE_START, V_PAUSE_EXPIRY, V_FEATURE_START, V_FEATURE_END,
+       V_QUALITY_START, V_QUALITY_END, V_COUNT };
+enum { L_LID_AC, L_LID_DC, L_IDLE_AC, L_IDLE_DC, L_COUNT };
+enum { G_ACTIVE_HOURS, G_PAUSE, G_COUNT };
+
+#define LEASE_VALUES    V_COUNT		/* the larger of the two tables */
+#define LEASE_GROUPS    L_COUNT
+_Static_assert((int)L_COUNT <= LEASE_VALUES && (int)G_COUNT <= LEASE_GROUPS, "lease tables");
+
+static const struct target update_value[V_COUNT] = {
+	{ L"SetActiveHours", POLICY_KEY, NULL, NULL, false },
+	{ L"ActiveHoursStart", POLICY_KEY, NULL, NULL, false },
+	{ L"ActiveHoursEnd", POLICY_KEY, NULL, NULL, false },
+	{ L"PauseUpdatesStartTime", UX_KEY, NULL, NULL, false },
+	{ L"PauseUpdatesExpiryTime", UX_KEY, NULL, NULL, false },
+	{ L"PauseFeatureUpdatesStartTime", UX_KEY, NULL, NULL, false },
+	{ L"PauseFeatureUpdatesEndTime", UX_KEY, NULL, NULL, false },
+	{ L"PauseQualityUpdatesStartTime", UX_KEY, NULL, NULL, false },
+	{ L"PauseQualityUpdatesEndTime", UX_KEY, NULL, NULL, false },
+};
+
+static const struct group update_group[G_COUNT] = {
 	{ V_SET_ACTIVE, V_ACTIVE_END, "Die Nutzungszeit" },
 	{ V_PAUSE_START, V_QUALITY_END, "Die Pause" },
+};
+
+static const struct target lid_value[L_COUNT] = {
+	{ L"LidActionAC", NULL, &sub_buttons, &lid_action, true },
+	{ L"LidActionDC", NULL, &sub_buttons, &lid_action, false },
+	{ L"SleepAfterAC", NULL, &sub_sleep, &standby_idle, true },
+	{ L"SleepAfterDC", NULL, &sub_sleep, &standby_idle, false },
+};
+
+/* each value of -l stands for itself */
+static const struct group lid_group[L_COUNT] = {
+	{ L_LID_AC, L_LID_AC, "Die Deckel-Einstellung am Netzteil" },
+	{ L_LID_DC, L_LID_DC, "Die Deckel-Einstellung im Akkubetrieb" },
+	{ L_IDLE_AC, L_IDLE_AC, "Die Standby-Zeit am Netzteil" },
+	{ L_IDLE_DC, L_IDLE_DC, "Die Standby-Zeit im Akkubetrieb" },
 };
 
 /* A registry value, or its absence */
@@ -435,23 +503,44 @@ struct reg_value {
 	BYTE data[256];
 };
 
-static struct {
-	bool want;		/* -r was given and has not expired */
-	bool owner;		/* this process owns LEASE_MUTEX ... */
+struct lease;
+
+/* What tells the two leases apart */
+struct lease_kind {
+	const char *name, *flag;	/* "PreventUpdateRestart", "-r" */
+	const char *holds;		/* what another caffeinate with the flag holds already */
+	HKEY root;			/* the record lives there */
+	const wchar_t *store, *orig, *written, *pending;
+	const wchar_t *mutex, *mutex_sd;
+	const struct target *value;
+	const struct group *group;
+	int ngroups;
+	long long renew_ms;
+	bool (*renew)(struct lease *);
+	const wchar_t *created;		/* key of others we may have created: deleted if empty */
+	bool admin;			/* needs administrator rights */
+};
+
+struct lease {
+	const struct lease_kind *kind;
+	bool want;		/* the option was given and has not expired */
+	bool owner;		/* this process owns the mutex ... */
 	bool taken;		/* ... and has cleared up after its predecessor */
-	bool saved[V_COUNT];	/* the original of the value is in ORIG_KEY */
-	bool left[G_COUNT];	/* the group was changed from outside: no longer written */
+	bool saved[LEASE_VALUES];	/* the original of the value is in the record */
+	bool left[LEASE_GROUPS];	/* the group was changed from outside: no longer written */
 	bool lost;		/* the last renewal failed; reported once */
+	bool applied;		/* -l: scheme holds what we wrote */
+	GUID scheme;		/* -l: the power scheme the record is about */
 	long long expires;	/* end of the lease (-t), or FOREVER */
 	long long renew_at;	/* next renewal, while owner */
 	HANDLE mutex;
-} lease;
+};
 
-/* Read HKLM\sub\name; a missing key or value is no error, just absent */
-static bool reg_get(const wchar_t *sub, const wchar_t *name, struct reg_value *v)
+/* Read root\sub\name; a missing key or value is no error, just absent */
+static bool reg_get(HKEY root, const wchar_t *sub, const wchar_t *name, struct reg_value *v)
 {
 	v->size = sizeof v->data;
-	LSTATUS e = RegGetValueW(HKEY_LOCAL_MACHINE, sub, name,
+	LSTATUS e = RegGetValueW(root, sub, name,
 	                         RRF_RT_ANY | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY,
 	                         &v->type, v->data, &v->size);
 
@@ -462,21 +551,21 @@ static bool reg_get(const wchar_t *sub, const wchar_t *name, struct reg_value *v
 	return false;
 }
 
-/* Write HKLM\sub\name, or delete it if v is absent */
-static bool reg_put(const wchar_t *sub, const wchar_t *name, const struct reg_value *v)
+/* Write root\sub\name, or delete it if v is absent */
+static bool reg_put(HKEY root, const wchar_t *sub, const wchar_t *name, const struct reg_value *v)
 {
 	HKEY k;
 	LSTATUS e;
 
 	if (v->present) {
-		e = RegCreateKeyExW(HKEY_LOCAL_MACHINE, sub, 0, NULL, 0,
+		e = RegCreateKeyExW(root, sub, 0, NULL, 0,
 		                    KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k, NULL);
 		if (e == ERROR_SUCCESS) {
 			e = RegSetValueExW(k, name, 0, v->type, v->data, v->size);
 			RegCloseKey(k);
 		}
 	} else {
-		e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k);
+		e = RegOpenKeyExW(root, sub, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k);
 		if (e == ERROR_SUCCESS) {
 			e = RegDeleteValueW(k, name);
 			RegCloseKey(k);
@@ -522,10 +611,10 @@ static void reg_ascii(struct reg_value *v, const char *s)
 }
 
 /* Delete a key of our own with everything below it */
-static bool reg_drop(const wchar_t *sub)
+static bool reg_drop(HKEY root, const wchar_t *sub)
 {
 	HKEY k;
-	LSTATUS e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub, 0, DELETE | KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k);
+	LSTATUS e = RegOpenKeyExW(root, sub, 0, DELETE | KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k);
 
 	if (e == ERROR_FILE_NOT_FOUND)
 		return true;
@@ -534,7 +623,7 @@ static bool reg_drop(const wchar_t *sub)
 		RegCloseKey(k);
 	}
 	if (e == ERROR_SUCCESS)
-		e = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, sub, KEY_WOW64_64KEY, 0);
+		e = RegDeleteKeyExW(root, sub, KEY_WOW64_64KEY, 0);
 	if (e == ERROR_SUCCESS || e == ERROR_FILE_NOT_FOUND)
 		return true;
 	fail("Registry %ls: %s", sub, win_error((DWORD)e));
@@ -542,52 +631,142 @@ static bool reg_drop(const wchar_t *sub)
 }
 
 /* Delete sub if nothing is left in it; anything else stays as it is */
-static void reg_drop_if_empty(const wchar_t *sub)
+static void reg_drop_if_empty(HKEY root, const wchar_t *sub)
 {
 	HKEY k;
 	DWORD subkeys, values;
 
-	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS)
+	if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS)
 		return;
 	LSTATUS e = RegQueryInfoKeyW(k, NULL, NULL, NULL, &subkeys, NULL, NULL, &values,
 	                             NULL, NULL, NULL, NULL);
 	RegCloseKey(k);
 	if (e == ERROR_SUCCESS && subkeys == 0 && values == 0)
-		RegDeleteKeyExW(HKEY_LOCAL_MACHINE, sub, KEY_WOW64_64KEY, 0);
+		RegDeleteKeyExW(root, sub, KEY_WOW64_64KEY, 0);
+}
+
+/* The power scheme that is in force now */
+static bool active_scheme(GUID *out)
+{
+	GUID *p = NULL;
+	DWORD e = PowerGetActiveScheme(NULL, &p);
+
+	if (e != ERROR_SUCCESS || !p) {
+		fail("PowerGetActiveScheme: %s", win_error(e));
+		return false;
+	}
+	*out = *p;
+	LocalFree(p);
+	return true;
+}
+
+/* A failed write of a power setting, in words the user can act on */
+static bool power_failed(const char *call, DWORD e)
+{
+	if (e == ERROR_ACCESS_DENIED)
+		fail("Die Energie-Einstellungen lassen sich nicht ändern (Terminal als Administrator starten)");
+	else
+		fail("%s: %s", call, win_error(e));
+	return false;
+}
+
+/* The current value i of a lease; a setting of a deleted power scheme is absent */
+static bool target_get(const struct lease *l, int i, struct reg_value *v)
+{
+	const struct target *t = &l->kind->value[i];
+	DWORD index = 0, e;
+
+	if (t->key)
+		return reg_get(HKEY_LOCAL_MACHINE, t->key, t->name, v);
+	e = (t->ac ? PowerReadACValueIndex : PowerReadDCValueIndex)(NULL, &l->scheme, t->subgroup,
+	                                                            t->setting, &index);
+	if (e == ERROR_FILE_NOT_FOUND) {
+		v->present = false;
+		return true;
+	}
+	if (e != ERROR_SUCCESS)
+		return power_failed("PowerReadValueIndex", e);
+	reg_dword(v, index);
+	return true;
+}
+
+/* Write value i of a lease; a power setting takes effect at once */
+static bool target_put(const struct lease *l, int i, const struct reg_value *v)
+{
+	const struct target *t = &l->kind->value[i];
+	DWORD index, e;
+	GUID now;
+
+	if (t->key)
+		return reg_put(HKEY_LOCAL_MACHINE, t->key, t->name, v);
+	if (!v->present)
+		return true;	/* a setting that did not exist: nothing to write */
+	memcpy(&index, v->data, sizeof index);
+	e = (t->ac ? PowerWriteACValueIndex : PowerWriteDCValueIndex)(NULL, &l->scheme, t->subgroup,
+	                                                              t->setting, index);
+	if (e != ERROR_SUCCESS)
+		return power_failed("PowerWriteValueIndex", e);
+	/* activating the active scheme again is how a change takes effect */
+	if (!active_scheme(&now))
+		return false;
+	e = PowerSetActiveScheme(NULL, &now);
+	return e == ERROR_SUCCESS || power_failed("PowerSetActiveScheme", e);
+}
+
+/* The power scheme the record is about: none in it, then l->scheme stays */
+static bool scheme_load(struct lease *l)
+{
+	struct reg_value v;
+
+	if (!reg_get(l->kind->root, l->kind->store, L"Scheme", &v))
+		return false;
+	if (v.present && v.type == REG_BINARY && v.size == sizeof l->scheme)
+		memcpy(&l->scheme, v.data, sizeof l->scheme);
+	return true;
+}
+
+static bool scheme_store(struct lease *l, const GUID *scheme)
+{
+	struct reg_value v = { .present = true, .type = REG_BINARY, .size = sizeof *scheme };
+
+	memcpy(v.data, scheme, sizeof *scheme);
+	l->scheme = *scheme;
+	return reg_put(l->kind->root, l->kind->store, L"Scheme", &v);
 }
 
 /*
- * Set value i and record it. Before the first write, the original goes to
- * ORIG_KEY, a value that did not exist as REG_NONE without data. The write
- * itself is announced under PENDING_KEY and confirmed under WRITTEN_KEY:
- * killed at any point in between, the value holds either what it held
- * before or what the record names.
+ * Set value i and record it. Before the first write, the original goes to the
+ * record, a value that did not exist as REG_NONE without data. The write itself
+ * is announced under Pending and confirmed under Written: killed at any point
+ * in between, the value holds either what it held before or what the record
+ * names.
  */
-static bool lease_put(int i, const struct reg_value *v)
+static bool lease_put(struct lease *l, int i, const struct reg_value *v)
 {
-	const wchar_t *key = wu_value[i].key, *name = wu_value[i].name;
+	const struct lease_kind *k = l->kind;
+	const wchar_t *name = k->value[i].name;
 	struct reg_value orig, gone = { .present = false };
 
-	if (!lease.saved[i]) {
-		if (!reg_get(key, name, &orig))
+	if (!l->saved[i]) {
+		if (!target_get(l, i, &orig))
 			return false;
 		if (!orig.present) {
 			orig.present = true;
 			orig.type = REG_NONE;
 			orig.size = 0;
 		}
-		if (!reg_put(ORIG_KEY, name, &orig))
+		if (!reg_put(k->root, k->orig, name, &orig))
 			return false;
-		lease.saved[i] = true;
+		l->saved[i] = true;
 	}
-	return reg_put(PENDING_KEY, name, v) && reg_put(key, name, v) &&
-	       reg_put(WRITTEN_KEY, name, v) && reg_put(PENDING_KEY, name, &gone);
+	return reg_put(k->root, k->pending, name, v) && target_put(l, i, v) &&
+	       reg_put(k->root, k->written, name, v) && reg_put(k->root, k->pending, name, &gone);
 }
 
-/* The original of value i from ORIG_KEY, absent if it did not exist; *recorded false if there is none */
-static bool orig_get(int i, struct reg_value *v, bool *recorded)
+/* The original of value i from the record, absent if it did not exist; *recorded false if there is none */
+static bool orig_get(const struct lease *l, int i, struct reg_value *v, bool *recorded)
 {
-	if (!reg_get(ORIG_KEY, wu_value[i].name, v))
+	if (!reg_get(l->kind->root, l->kind->orig, l->kind->value[i].name, v))
 		return false;
 	*recorded = v->present;
 	if (v->present && v->type == REG_NONE && v->size == 0)
@@ -602,19 +781,20 @@ static bool orig_get(int i, struct reg_value *v, bool *recorded)
  * give-back that broke off. Without a recorded original it is never ours:
  * there is nothing to give back.
  */
-static bool value_state(int i, bool restoring, bool *touched, bool *ours)
+static bool value_state(const struct lease *l, int i, bool restoring, bool *touched, bool *ours)
 {
 	struct reg_value written, pending, orig, now;
-	const wchar_t *name = wu_value[i].name;
+	const wchar_t *name = l->kind->value[i].name;
 	bool recorded;
 
 	*touched = *ours = false;
-	if (!reg_get(WRITTEN_KEY, name, &written) || !reg_get(PENDING_KEY, name, &pending))
+	if (!reg_get(l->kind->root, l->kind->written, name, &written) ||
+	    !reg_get(l->kind->root, l->kind->pending, name, &pending))
 		return false;
 	*touched = written.present || pending.present;
 	if (!*touched)
 		return true;
-	if (!reg_get(wu_value[i].key, name, &now) || !orig_get(i, &orig, &recorded))
+	if (!target_get(l, i, &now) || !orig_get(l, i, &orig, &recorded))
 		return false;
 	*ours = recorded && ((written.present && reg_equal(&now, &written)) ||
 	                     (pending.present && reg_equal(&now, &pending)) ||
@@ -627,12 +807,12 @@ static bool value_state(int i, bool restoring, bool *touched, bool *ours)
  * if one of those no longer holds what caffeinate wrote - someone else has
  * changed the group since.
  */
-static bool group_state(int g, bool restoring, bool touched[V_COUNT], bool ours[V_COUNT], bool *any,
-                        bool *changed)
+static bool group_state(const struct lease *l, int g, bool restoring, bool touched[LEASE_VALUES],
+                        bool ours[LEASE_VALUES], bool *any, bool *changed)
 {
 	*any = *changed = false;
-	for (int i = wu_group[g].first; i <= wu_group[g].last; i++) {
-		if (!value_state(i, restoring, &touched[i], &ours[i]))
+	for (int i = l->kind->group[g].first; i <= l->kind->group[g].last; i++) {
+		if (!value_state(l, i, restoring, &touched[i], &ours[i]))
 			return false;
 		*any |= touched[i];
 		*changed |= touched[i] && !ours[i];
@@ -646,22 +826,26 @@ static bool group_state(int g, bool restoring, bool touched[V_COUNT], bool ours[
  * stays as it is. Either way the record of the group is cleared. restoring:
  * see value_state(); false while the lease runs.
  */
-static bool give_back_group(int g, bool restoring)
+static bool give_back_group(struct lease *l, int g, bool restoring)
 {
-	int first = wu_group[g].first, last = wu_group[g].last;
-	bool touched[V_COUNT], ours[V_COUNT], any, changed, recorded;
-	struct reg_value orig, gone = { .present = false };
+	const struct lease_kind *k = l->kind;
+	int first = k->group[g].first, last = k->group[g].last;
+	bool touched[LEASE_VALUES], ours[LEASE_VALUES], any, changed, recorded;
+	struct reg_value orig, now, gone = { .present = false };
 
-	if (!group_state(g, restoring, touched, ours, &any, &changed))
+	if (!group_state(l, g, restoring, touched, ours, &any, &changed))
 		return false;
 	if (!any)
 		return true;
 	if (changed)
-		DBG("%s wurde inzwischen geändert und bleibt so", wu_group[g].what);
+		DBG("%s wurde inzwischen geändert und bleibt so", k->group[g].what);
 	for (int i = first; i <= last && !changed; i++) {
 		if (!touched[i])
 			continue;
-		if (!orig_get(i, &orig, &recorded) || !reg_put(wu_value[i].key, wu_value[i].name, &orig))
+		if (!orig_get(l, i, &orig, &recorded) || !target_get(l, i, &now))
+			return false;
+		/* a write that never happened - refused, say - needs none either */
+		if (!reg_equal(&now, &orig) && !target_put(l, i, &orig))
 			return false;
 	}
 	/* Only now, and the changed values last: until then a kill leaves a
@@ -670,8 +854,8 @@ static bool give_back_group(int g, bool restoring)
 		for (int i = first; i <= last; i++) {
 			if ((!touched[i] || ours[i]) != (pass == 0))
 				continue;
-			if (!reg_put(WRITTEN_KEY, wu_value[i].name, &gone) ||
-			    !reg_put(PENDING_KEY, wu_value[i].name, &gone))
+			if (!reg_put(k->root, k->written, k->value[i].name, &gone) ||
+			    !reg_put(k->root, k->pending, k->value[i].name, &gone))
 				return false;
 		}
 	}
@@ -680,45 +864,51 @@ static bool give_back_group(int g, bool restoring)
 
 /*
  * Put back everything the record says caffeinate changed, then delete the
- * record. If a group fails, the record stays for the next caffeinate -r.
+ * record. If a group fails, the record stays for the next caffeinate.
  */
-static bool give_back_all(void)
+static bool give_back_all(struct lease *l)
 {
+	const struct lease_kind *k = l->kind;
 	bool ok = true;
 
-	for (int g = 0; g < G_COUNT; g++)
-		ok &= give_back_group(g, true);
+	l->applied = false;
+	if (!scheme_load(l))
+		return false;
+	for (int g = 0; g < k->ngroups; g++)
+		ok &= give_back_group(l, g, true);
 	if (!ok)
 		return false;
-	reg_drop_if_empty(POLICY_KEY);	/* caffeinate may have created it */
-	if (!reg_drop(STORE_KEY))
+	if (k->created)
+		reg_drop_if_empty(k->root, k->created);	/* caffeinate may have created it */
+	if (!reg_drop(k->root, k->store))
 		return false;
-	reg_drop_if_empty(OWN_KEY);
-	memset(lease.saved, 0, sizeof lease.saved);
+	reg_drop_if_empty(k->root, OWN_KEY);
+	memset(l->saved, 0, sizeof l->saved);
 	return true;
 }
 
 /*
  * A group changed from outside while the lease runs - an administrator set
- * the active hours, the user resumed updates - is left to whoever changed
- * it: caffeinate clears its record of the group and writes it no more.
+ * the active hours, the user resumed updates or chose another lid action - is
+ * left to whoever changed it: caffeinate clears its record of the group and
+ * writes it no more.
  */
-static bool leave_changed_groups(void)
+static bool leave_changed_groups(struct lease *l)
 {
-	bool touched[V_COUNT], ours[V_COUNT], any, changed;
+	bool touched[LEASE_VALUES], ours[LEASE_VALUES], any, changed;
 
-	for (int g = 0; g < G_COUNT; g++) {
-		if (lease.left[g])
+	for (int g = 0; g < l->kind->ngroups; g++) {
+		if (l->left[g])
 			continue;
-		if (!group_state(g, false, touched, ours, &any, &changed))
+		if (!group_state(l, g, false, touched, ours, &any, &changed))
 			return false;
 		if (!changed)
 			continue;
-		if (!give_back_group(g, false))
+		if (!give_back_group(l, g, false))
 			return false;
-		lease.left[g] = true;
-		say("%s: %s wurde von außen geändert, caffeinate lässt sie ab jetzt so", LEASE_NAME,
-		    wu_group[g].what);
+		l->left[g] = true;
+		say("%s: %s wurde von außen geändert, caffeinate lässt sie ab jetzt so", l->kind->name,
+		    l->kind->group[g].what);
 	}
 	return true;
 }
@@ -760,27 +950,27 @@ static void utc_stamp(unsigned hours, char *out, size_t max)
 }
 
 /* Active hours from the hour before now to 17 hours ahead */
-static bool renew_active_hours(void)
+static bool renew_active_hours(struct lease *l)
 {
 	struct reg_value v;
 	SYSTEMTIME local;
 
 	GetLocalTime(&local);
 	reg_dword(&v, 1);
-	if (!lease_put(V_SET_ACTIVE, &v))
+	if (!lease_put(l, V_SET_ACTIVE, &v))
 		return false;
 	reg_dword(&v, (local.wHour + 23u) % 24);
-	if (!lease_put(V_ACTIVE_START, &v))
+	if (!lease_put(l, V_ACTIVE_START, &v))
 		return false;
 	reg_dword(&v, (local.wHour + 17u) % 24);
-	if (!lease_put(V_ACTIVE_END, &v))
+	if (!lease_put(l, V_ACTIVE_END, &v))
 		return false;
-	DBG("%s: Nutzungszeit %u-%u Uhr", LEASE_NAME, (local.wHour + 23u) % 24, (local.wHour + 17u) % 24);
+	DBG("%s: Nutzungszeit %u-%u Uhr", UPDATE_NAME, (local.wHour + 23u) % 24, (local.wHour + 17u) % 24);
 	return true;
 }
 
 /* The pause until PAUSE_HOURS from now, unless the user's own lasts longer */
-static bool renew_pause(void)
+static bool renew_pause(struct lease *l)
 {
 	struct reg_value start, end, current;
 	char text[32];
@@ -789,72 +979,148 @@ static bool renew_pause(void)
 	reg_ascii(&start, text);
 	utc_stamp(PAUSE_HOURS, text, sizeof text);
 	reg_ascii(&end, text);
-	if (!reg_get(UX_KEY, wu_value[V_PAUSE_EXPIRY].name, &current))
+	if (!target_get(l, V_PAUSE_EXPIRY, &current))
 		return false;
 	if (stamp_value(&current) > stamp_value(&end)) {
 		DBG("Windows Update ist schon länger pausiert, die Pause bleibt so");
 		return true;
 	}
 	for (int i = V_PAUSE_START; i <= V_QUALITY_END; i += 2)
-		if (!lease_put(i, &start) || !lease_put(i + 1, &end))
+		if (!lease_put(l, i, &start) || !lease_put(l, i + 1, &end))
 			return false;
-	DBG("%s: Pause bis %s", LEASE_NAME, text);
+	DBG("%s: Pause bis %s", UPDATE_NAME, text);
 	return true;
 }
 
-/* Apply the lease once more, to the groups nobody else has taken over */
-static bool lease_renew(void)
+/* -r: apply the lease once more, to the groups nobody else has taken over */
+static bool renew_update(struct lease *l)
 {
-	if (!leave_changed_groups())
+	if (!l->left[G_ACTIVE_HOURS] && !renew_active_hours(l))
 		return false;
-	if (!lease.left[G_ACTIVE_HOURS] && !renew_active_hours())
-		return false;
-	return lease.left[G_PAUSE] || renew_pause();
+	return l->left[G_PAUSE] || renew_pause(l);
 }
 
 /*
- * Become the one that manages the registry: first give back what a killed
+ * -l: nothing to do while the changed scheme is still the active one. At first,
+ * and after a switch to another scheme: give the old one back, change this one.
+ */
+static bool renew_lid(struct lease *l)
+{
+	struct reg_value never, current;
+	GUID now;
+
+	if (!active_scheme(&now))
+		return false;
+	if (l->applied && !memcmp(&now, &l->scheme, sizeof now))
+		return true;
+	if (!give_back_all(l) || !scheme_store(l, &now))
+		return false;
+	memset(l->left, 0, sizeof l->left);
+	reg_dword(&never, 0);	/* "do nothing" and "never" are both 0 */
+	for (int i = 0; i < L_COUNT; i++) {
+		if (!target_get(l, i, &current))
+			return false;
+		/* a setting this machine does not have could not be given back */
+		if (current.present && !lease_put(l, i, &never))
+			return false;
+	}
+	l->applied = true;
+	DBG("%s: Zuklappen und Standby-Zeit sind abgestellt", l->kind->name);
+	return true;
+}
+
+static const struct lease_kind update_kind = {
+	.name = UPDATE_NAME, .flag = "-r", .holds = "hält Windows Update schon auf",
+	.root = HKEY_LOCAL_MACHINE,
+	.store = UPDATE_STORE, .orig = UPDATE_STORE L"\\Original",
+	.written = UPDATE_STORE L"\\Written", .pending = UPDATE_STORE L"\\Pending",
+	.mutex = UPDATE_MUTEX, .mutex_sd = UPDATE_MUTEX_SD,
+	.value = update_value, .group = update_group, .ngroups = G_COUNT,
+	.renew_ms = RENEW_MS, .renew = renew_update,
+	.created = POLICY_KEY, .admin = true,
+};
+
+static const struct lease_kind lid_kind = {
+	.name = "PreventLidSleep", .flag = "-l", .holds = "hat das Zuklappen schon abgestellt",
+	.root = HKEY_CURRENT_USER,
+	.store = LID_STORE, .orig = LID_STORE L"\\Original",
+	.written = LID_STORE L"\\Written", .pending = LID_STORE L"\\Pending",
+	.mutex = LID_MUTEX, .mutex_sd = LID_MUTEX_SD,
+	.value = lid_value, .group = lid_group, .ngroups = L_COUNT,
+	.renew_ms = LID_POLL_MS, .renew = renew_lid,
+};
+
+enum { K_LID, K_UPDATE, K_COUNT };
+
+static struct lease lease[K_COUNT] = {
+	[K_LID] = { .kind = &lid_kind },
+	[K_UPDATE] = { .kind = &update_kind },
+};
+
+/* Apply the lease once more, leaving alone what someone else has changed */
+static bool lease_renew(struct lease *l)
+{
+	return leave_changed_groups(l) && l->kind->renew(l);
+}
+
+/*
+ * Become the one that manages the settings: first give back what a killed
  * caffeinate left behind, then apply the lease.
  */
-static bool lease_take(void)
+static bool lease_take(struct lease *l)
 {
-	if (!give_back_all())
+	if (!give_back_all(l))
 		return false;
-	lease.taken = true;
-	return lease_renew();
+	l->taken = true;
+	return lease_renew(l);
 }
 
 /* Renew the lease when due; a failure is reported once and retried every LOST_RETRY_MS */
-static void lease_tick(void)
+static void lease_tick(struct lease *l)
 {
-	bool ok = lease.taken ? lease_renew() : lease_take();
+	bool ok = l->taken ? lease_renew(l) : lease_take(l);
 
 	if (ok) {
-		if (lease.lost)
-			say("%s: Sperre wieder angelegt", LEASE_NAME);
-		lease.lost = false;
-		lease.renew_at = now_ms() + RENEW_MS;
+		if (l->lost)
+			say("%s: Sperre wieder angelegt", l->kind->name);
+		l->lost = false;
+		l->renew_at = now_ms() + l->kind->renew_ms;
 		return;
 	}
-	if (!lease.lost)
-		say("%s: Sperre verloren: %s; neuer Versuch jede Minute", LEASE_NAME, reason);
-	lease.lost = true;
-	lease.renew_at = now_ms() + LOST_RETRY_MS;
+	if (!l->lost)
+		say("%s: Sperre verloren: %s; neuer Versuch jede Minute", l->kind->name, reason);
+	l->lost = true;
+	l->renew_at = now_ms() + LOST_RETRY_MS;
 }
 
-/* The mutex became ours: another caffeinate -r ended (or there was none) */
-static void lease_owned(void)
+/* The mutex became ours: another caffeinate ended (or there was none) */
+static void lease_owned(struct lease *l)
 {
-	lease.owner = true;
-	lease.renew_at = now_ms();
-	DBG("%s: Windows Update wird von diesem caffeinate aufgehalten", LEASE_NAME);
+	l->owner = true;
+	l->renew_at = now_ms();
+	DBG("%s: wird von diesem caffeinate gehalten", l->kind->name);
 }
 
-/*
- * Start -r. Fails without administrator rights. If another caffeinate -r
- * holds the lease already, this one waits in the event loop to take over.
- */
-static bool lease_create(long long expires)
+/* Open or create the mutex of a lease; NULL with reason set */
+static HANDLE lease_mutex(const struct lease_kind *k)
+{
+	SECURITY_ATTRIBUTES sa = { .nLength = sizeof sa };
+
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(k->mutex_sd, SDDL_REVISION_1,
+	                                                          &sa.lpSecurityDescriptor, NULL)) {
+		fail("Sicherheitsbeschreibung: %s", win_error(GetLastError()));
+		return NULL;
+	}
+	HANDLE m = CreateMutexW(&sa, FALSE, k->mutex);
+	DWORD err = GetLastError();
+	LocalFree(sa.lpSecurityDescriptor);
+	if (!m)
+		fail("CreateMutex: %s", win_error(err));
+	return m;
+}
+
+/* -r writes to HKLM, which takes administrator rights: say so right away */
+static bool admin_rights(void)
 {
 	HKEY k;
 	LSTATUS e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, &k);
@@ -868,34 +1134,33 @@ static bool lease_create(long long expires)
 		return false;
 	}
 	RegCloseKey(k);
+	return true;
+}
 
-	/* not open to everyone: a user without rights could hold it otherwise */
-	SECURITY_ATTRIBUTES sa = { .nLength = sizeof sa };
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(LEASE_MUTEX_SD, SDDL_REVISION_1,
-	                                                          &sa.lpSecurityDescriptor, NULL)) {
-		fail("Sicherheitsbeschreibung: %s", win_error(GetLastError()));
+/*
+ * Start a lease. If another caffeinate with the same option holds it already,
+ * this one waits in the event loop to take over.
+ */
+static bool lease_create(struct lease *l, long long expires)
+{
+	if (l->kind->admin && !admin_rights())
 		return false;
-	}
-	lease.mutex = CreateMutexW(&sa, FALSE, LEASE_MUTEX);
-	DWORD err = GetLastError();
-	LocalFree(sa.lpSecurityDescriptor);
-	if (!lease.mutex) {
-		fail("CreateMutex: %s", win_error(err));
+	l->mutex = lease_mutex(l->kind);
+	if (!l->mutex)
 		return false;
-	}
-	lease.want = true;
-	lease.expires = expires;
-	switch (WaitForSingleObject(lease.mutex, 0)) {
+	l->want = true;
+	l->expires = expires;
+	switch (WaitForSingleObject(l->mutex, 0)) {
 	case WAIT_OBJECT_0:
 	case WAIT_ABANDONED:	/* its last owner was killed */
-		lease_owned();
-		if (!lease_take())
+		lease_owned(l);
+		if (!lease_take(l))
 			return false;
-		lease.renew_at = now_ms() + RENEW_MS;
+		l->renew_at = now_ms() + l->kind->renew_ms;
 		return true;
 	case WAIT_TIMEOUT:
-		say("%s: ein anderes caffeinate -r hält Windows Update schon auf; übernehme, wenn es endet",
-		    LEASE_NAME);
+		say("%s: ein anderes caffeinate %s %s; übernehme, wenn es endet", l->kind->name,
+		    l->kind->flag, l->kind->holds);
 		return true;
 	default:
 		fail("WaitForSingleObject: %s", win_error(GetLastError()));
@@ -903,26 +1168,109 @@ static bool lease_create(long long expires)
 	}
 }
 
-/* End -r: give the values back and hand the mutex on. Safe to call twice. */
-static void lease_end(void)
+/* End a lease: give the values back and hand the mutex on. Safe to call twice. */
+static void lease_end(struct lease *l)
 {
-	if (lease.owner) {
+	if (l->owner) {
 		/* even if not yet taken: what a killed predecessor left behind */
-		if (!give_back_all())
+		if (!give_back_all(l))
 			say("%s: alte Einstellungen nicht vollständig zurückgesetzt: %s; "
-			    "das nächste caffeinate -r holt es nach", LEASE_NAME, reason);
-		ReleaseMutex(lease.mutex);
+			    "das nächste caffeinate %s holt es nach", l->kind->name, reason, l->kind->flag);
+		ReleaseMutex(l->mutex);
 	}
-	if (lease.mutex)
-		CloseHandle(lease.mutex);
-	if (lease.want)
-		DBG("%s freigegeben", LEASE_NAME);
-	lease.mutex = NULL;
-	lease.want = lease.owner = lease.taken = lease.lost = false;
-	memset(lease.left, 0, sizeof lease.left);
+	if (l->mutex)
+		CloseHandle(l->mutex);
+	if (l->want)
+		DBG("%s freigegeben", l->kind->name);
+	l->mutex = NULL;
+	l->want = l->owner = l->taken = l->lost = false;
+	memset(l->left, 0, sizeof l->left);
+}
+
+/*
+ * A caffeinate -l that was killed left the lid doing nothing: a laptop in a bag
+ * would keep running. Unless another caffeinate -l holds the lease, give the
+ * settings back now.
+ */
+static void lid_recover(void)
+{
+	struct lease *l = &lease[K_LID];
+	HKEY k;
+
+	if (RegOpenKeyExW(l->kind->root, l->kind->store, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+		return;		/* nothing left behind: the usual case */
+	RegCloseKey(k);
+	HANDLE m = lease_mutex(l->kind);
+	if (!m)
+		return;
+	DWORD r = WaitForSingleObject(m, 0);
+	if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) {
+		if (give_back_all(l))
+			say("%s: Einstellungen eines abgebrochenen caffeinate -l zurückgesetzt", l->kind->name);
+		else
+			say("%s: alte Einstellungen nicht zurückgesetzt: %s", l->kind->name, reason);
+		ReleaseMutex(m);
+	}
+	CloseHandle(m);
+}
+
+/* What the guard does: wait for caffeinate pid to end, then give back what it may have left */
+static int lid_guard(DWORD pid)
+{
+	HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+
+	if (p) {
+		WaitForSingleObject(p, INFINITE);
+		CloseHandle(p);
+	}
+	lid_recover();
+	return EXIT_SUCCESS;
+}
+
+/*
+ * Nothing in Windows gives a setting back when a process is killed. A second,
+ * detached caffeinate therefore waits for this one to end and does it then.
+ * It inherits no handle, so it holds nobody's pipe open. Should it be missing
+ * or killed as well, the next caffeinate does it.
+ */
+static void lid_guard_start(void)
+{
+	static wchar_t exe[CMDLINE_MAX], line[CMDLINE_MAX], home[MAX_PATH];
+	STARTUPINFOW si = { .cb = sizeof si };
+	PROCESS_INFORMATION pi;
+	DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+	DWORD n = GetModuleFileNameW(NULL, exe, CMDLINE_MAX);
+	UINT h = GetSystemDirectoryW(home, MAX_PATH);	/* holds no directory of the user busy */
+
+	if (n == 0 || n >= CMDLINE_MAX || h == 0 || h >= MAX_PATH ||
+	    _snwprintf(line, CMDLINE_MAX, L"\"%ls\" " TEXT(GUARD_ARG) L" %lu", exe,
+	               (unsigned long)GetCurrentProcessId()) < 0) {
+		DBG("Wächter: Pfad zu lang");
+		return;
+	}
+	line[CMDLINE_MAX - 1] = L'\0';
+	/* leave a job that would end its processes together, where that is allowed */
+	BOOL ok = CreateProcessW(exe, line, NULL, NULL, FALSE, flags | CREATE_BREAKAWAY_FROM_JOB,
+	                         NULL, home, &si, &pi);
+	if (!ok && GetLastError() == ERROR_ACCESS_DENIED)
+		ok = CreateProcessW(exe, line, NULL, NULL, FALSE, flags, NULL, home, &si, &pi);
+	if (!ok) {
+		DBG("Wächter: %s", win_error(GetLastError()));
+		return;
+	}
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
 }
 
 static bool session_over;	/* WM_ENDSESSION: the session ends, so does caffeinate */
+
+/* Have every lease we manage renewed at once */
+static void leases_due(void)
+{
+	for (int i = 0; i < K_COUNT; i++)
+		if (lease[i].owner)
+			lease[i].renew_at = now_ms();
+}
 
 static LRESULT CALLBACK session_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -931,19 +1279,19 @@ static LRESULT CALLBACK session_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 		if (!wp)
 			break;
 		/* Windows may end the process as soon as this returns */
-		lease_end();
+		for (int i = 0; i < K_COUNT; i++)
+			lease_end(&lease[i]);
 		session_over = true;
 		return 0;
 	case WM_POWERBROADCAST:
 		/* back from sleep: the waits did not count the time asleep, the
 		 * renewal may be overdue */
-		if (wp == PBT_APMRESUMEAUTOMATIC && lease.owner)
-			lease.renew_at = now_ms();
+		if (wp == PBT_APMRESUMEAUTOMATIC)
+			leases_due();
 		return TRUE;
 	case WM_TIMECHANGE:
 		/* another time zone moves the active hours */
-		if (lease.owner)
-			lease.renew_at = now_ms();
+		leases_due();
 		return 0;
 	}
 	return DefWindowProcW(w, msg, wp, lp);
@@ -971,12 +1319,25 @@ static void release_all(void)
 {
 	for (int i = 0; i < A_COUNT; i++)
 		release_one(i);
-	lease_end();
+	for (int i = 0; i < K_COUNT; i++)
+		lease_end(&lease[i]);
+}
+
+/* Start a lease for create_assertions(), with its message if that fails */
+static bool create_lease(struct lease *l, long timeout)
+{
+	if (lease_create(l, expiry_after(timeout)))
+		return true;
+	if (*reason && !debug)
+		say("%s", reason);
+	fprintf(stderr, "Failed to create %s assertion\n", l->kind->name);
+	return false;
 }
 
 /*
  * Like createAssertions() in Apple's source: create the requested assertions in
- * type order, then -r. false = failure, with the message printed.
+ * type order, then the leases of -l and -r. false = failure, with the message
+ * printed.
  */
 static bool create_assertions(const struct options *o)
 {
@@ -998,14 +1359,13 @@ static bool create_assertions(const struct options *o)
 		as[i].expires = expiry_after(timeout);
 		DBG("%s angelegt%s", type_name[i], as[i].expires == FOREVER ? "" : " (mit Timeout)");
 	}
-	/* -r follows -t only, not the implicit 5 s of -u */
-	if (o->update && !lease_create(expiry_after(o->timeout))) {
-		if (*reason && !debug)
-			say("%s", reason);
-		fprintf(stderr, "Failed to create %s assertion\n", LEASE_NAME);
-		return false;
+	/* the leases follow -t only, not the implicit 5 s of -u */
+	if (o->want[A_LID]) {
+		if (!create_lease(&lease[K_LID], o->timeout))
+			return false;
+		lid_guard_start();
 	}
-	return true;
+	return !o->update || create_lease(&lease[K_UPDATE], o->timeout);
 }
 
 /* ---------------------------------------------------------------- Command */
@@ -1385,7 +1745,7 @@ static BOOL WINAPI ctrl_handler(DWORD type)
 
 /*
  * The wait of one loop round: until the earliest deadline, or until the stop
- * event, the watched process, the lease mutex or a window message. Returns
+ * event, the watched process, a lease mutex or a window message. Returns
  * the index of the handle that fired, n for a message, -1 for the deadline,
  * -2 on error.
  */
@@ -1401,12 +1761,12 @@ static int wait_any(HANDLE *h, DWORD n, long long next)
 	if (r < WAIT_OBJECT_0 + n + 1)
 		return (int)(r - WAIT_OBJECT_0);
 	if (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + n)
-		return (int)(r - WAIT_ABANDONED_0);	/* the lease mutex, from a killed owner */
+		return (int)(r - WAIT_ABANDONED_0);	/* a lease mutex, from a killed owner */
 	say("MsgWaitForMultipleObjects: %s", win_error(GetLastError()));
 	return -2;
 }
 
-/* Expire assertions and the lease, run the periodic checks; returns the next deadline */
+/* Expire assertions and leases, run the periodic checks; returns the next deadline */
 static long long run_timers(long long next)
 {
 	long long now = now_ms();
@@ -1428,14 +1788,18 @@ static long long run_timers(long long next)
 		reported = !ok;
 		next = earlier(next, now + AC_POLL_MS);
 	}
-	if (lease.want && lease.expires != FOREVER && lease.expires <= now)
-		lease_end();
-	if (lease.want) {
-		next = earlier(next, lease.expires);
-		if (lease.owner && lease.renew_at <= now)
-			lease_tick();
-		if (lease.owner)
-			next = earlier(next, lease.renew_at);
+	for (int i = 0; i < K_COUNT; i++) {
+		struct lease *l = &lease[i];
+
+		if (l->want && l->expires != FOREVER && l->expires <= now)
+			lease_end(l);
+		if (!l->want)
+			continue;
+		next = earlier(next, l->expires);
+		if (l->owner && l->renew_at <= now)
+			lease_tick(l);
+		if (l->owner)
+			next = earlier(next, l->renew_at);
 	}
 	return next;
 }
@@ -1486,9 +1850,12 @@ int main(void)
 	char **argv = utf8_argv(&argc);
 
 	debug = env && *env && strcmp(env, "0") != 0;
+	if (argc == 3 && !strcmp(argv[1], GUARD_ARG))
+		return lid_guard((DWORD)strtoul(argv[2], NULL, 10));
 	int status = parse_options(argc, argv, &opt);
 	if (status >= 0)
 		return status;
+	lid_recover();
 
 	bool have_cmd = argc - opt.cmd > 0;
 	HANDLE proc = NULL;		/* the process whose end is awaited */
@@ -1527,7 +1894,7 @@ int main(void)
 		}
 	}
 
-	if (opt.update)
+	if (opt.update || opt.want[A_LID])
 		watch_session_end();
 	if (!create_assertions(&opt)) {
 		release_all();
@@ -1553,14 +1920,15 @@ int main(void)
 			next = earlier(next, now_ms() + PID_POLL_MS);
 		}
 
-		/* wait set: stop event, the process if there is one, the lease mutex
-		 * while another caffeinate owns it */
-		HANDLE h[3] = { stop_event };
-		DWORD n = 1, i_proc = 0, i_mutex = 0;
+		/* wait set: stop event, the process if there is one, the mutex of each
+		 * lease while another caffeinate owns it */
+		HANDLE h[2 + K_COUNT] = { stop_event };
+		DWORD n = 1, i_proc = 0, i_mutex[K_COUNT] = { 0 };
 		if (proc)
 			h[i_proc = n++] = proc;
-		if (lease.want && !lease.owner)
-			h[i_mutex = n++] = lease.mutex;
+		for (int i = 0; i < K_COUNT; i++)
+			if (lease[i].want && !lease[i].owner)
+				h[i_mutex[i] = n++] = lease[i].mutex;
 
 		int r = wait_any(h, n, next);
 		if (r == -2) {
@@ -1573,8 +1941,9 @@ int main(void)
 		}
 		if (r > 0 && (DWORD)r == i_proc)
 			break;
-		if (r > 0 && (DWORD)r == i_mutex)
-			lease_owned();
+		for (int i = 0; i < K_COUNT; i++)
+			if (r > 0 && (DWORD)r == i_mutex[i])
+				lease_owned(&lease[i]);
 		if ((DWORD)r == n) {	/* window messages: only the session end matters */
 			MSG m;
 			while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE))

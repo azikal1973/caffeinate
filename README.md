@@ -27,7 +27,7 @@ caffeinate -t 3600         # eine Stunde lang, Strg+C beendet vorher
 caffeinate -d              # auch der Bildschirm bleibt an
 caffeinate -i make         # solange make läuft
 caffeinate -w 4711         # bis Prozess 4711 endet
-caffeinate -l              # Notebook zuklappen erlaubt (nur Linux)
+caffeinate -l              # Notebook zuklappen erlaubt
 caffeinate -l make         # zugeklappt weiterbauen, solange make läuft
 caffeinate --help          # Anleitung: was jede Option sperrt (auch -h)
 ```
@@ -38,6 +38,9 @@ caffeinate --help          # Anleitung: was jede Option sperrt (auch -h)
 startet, bekommt zusätzlich die Anleitung zu sehen. In Skripten und Diensten bleibt es still.
 
 ### Was sperrt was?
+
+Die Tabelle gilt für Linux. Unter Windows bleibt der Standby, den man selbst verlangt, immer möglich,
+siehe [Windows](#windows).
 
 | Aufruf | Ruhezustand bei Leerlauf | Bildschirm bleibt an | Deckel zuklappen | Gilt |
 |---|---|---|---|---|
@@ -53,6 +56,8 @@ Nie gesperrt werden Herunterfahren, Neustart, Abmelden und das Sperren des Bilds
 Für zugeklapptes Arbeiten ist `-il` richtig, `-d` kostet dort nur Strom.
 
 ### Mit zugeklapptem Deckel weiterarbeiten (`-l`)
+
+Dieser Abschnitt beschreibt Linux, für Windows siehe [Zuklappen unter Windows](#zuklappen-unter-windows--l).
 
 `-l` gibt es bei Apple nicht. Solange caffeinate läuft, geht der Rechner beim Zuklappen nicht in den
 Ruhezustand, **am Netzteil wie im Akkubetrieb**. Dabei gilt:
@@ -304,12 +309,13 @@ auf dem Mac.
 Windows 10 und 11, x64 und ARM64. Die Optionen sind dieselben, dazu kommt `-r`:
 
 ```
-caffeinate [-dirsu] [-t timeout] [-w Process ID] [command arguments...]
+caffeinate [-dilrsu] [-t timeout] [-w Process ID] [command arguments...]
 ```
 
 ```powershell
 caffeinate                     # kein Standby, bis Strg+C
 caffeinate -r                  # dazu kein Neustart durch Windows Update (Terminal als Administrator)
+caffeinate -l                  # weiterarbeiten, auch bei zugeklapptem Notebook
 caffeinate -d -t 3600          # eine Stunde lang bleibt auch der Bildschirm an
 caffeinate npm run build       # solange der Befehl läuft; npm.cmd wird über PATHEXT gefunden
 caffeinate -w 4712             # bis Prozess 4712 endet
@@ -477,7 +483,8 @@ Ob die Standby-Sperre wirkt, zeigt `powercfg /requests` in einem Terminal (Admin
 | `caffeinate: Windows Update lässt sich nur mit Administratorrechten aufhalten (Terminal als Administrator starten)` | `-r` braucht ein Terminal (Administrator), siehe Schritt 1. |
 | `caffeinate: robocopx: Das System kann die angegebene Datei nicht finden` | Den Befehl hinter caffeinate gibt es nicht, meist ein Tippfehler. caffeinate sucht ihn wie PowerShell im `Path`, nicht im aktuellen Ordner. Ein Skript im aktuellen Ordner startet `caffeinate .\name.cmd`, ein PowerShell-Skript `caffeinate powershell -File .\skript.ps1`. |
 | `Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert.` | Smart App Control blockiert caffeinate, siehe Schritt 2. |
-| Der Rechner geht trotzdem in den Standby | Zuklappen des Laptops, der Netzschalter und Start › Ein/Aus › Energie sparen wirken immer, siehe [Was caffeinate unter Windows nicht verhindert](#was-caffeinate-unter-windows-nicht-verhindert). |
+| Der Rechner geht trotzdem in den Standby | Beim Zuklappen des Laptops hilft `-l`. Der Netzschalter und Start › Ein/Aus › Energie sparen wirken immer, siehe [Was caffeinate unter Windows nicht verhindert](#was-caffeinate-unter-windows-nicht-verhindert). |
+| Zuklappen bewirkt nach dem Ende nichts mehr | caffeinate `-l` und sein Wächter wurden gewaltsam beendet. `caffeinate -t 1` stellt die alten Einstellungen wieder her. |
 | Der Hinweis „von Ihrer Organisation verwaltet“ bleibt nach dem Ende stehen | caffeinate `-r` wurde gewaltsam beendet (Task-Manager, Absturz, Strom weg). Im Terminal (Administrator) `caffeinate -r -t 1` ausführen, das stellt die alten Einstellungen wieder her. |
 
 `CAFFEINATE_DEBUG` zeigt jeden Schritt an: `$env:CAFFEINATE_DEBUG = 1` und danach caffeinate im
@@ -505,8 +512,8 @@ if (Get-Process caffeinate -ErrorAction SilentlyContinue) { 'caffeinate läuft n
 }
 ```
 
-Nach einem normalen Ende hinterlässt caffeinate nichts, auch nicht mit `-r`: Die Sicherung unter
-`HKLM\SOFTWARE\caffeinate` wird dann gelöscht.
+Nach einem normalen Ende hinterlässt caffeinate nichts, auch nicht mit `-r` oder `-l`: Die Sicherungen
+unter `HKLM\SOFTWARE\caffeinate` und `HKCU\SOFTWARE\caffeinate` werden dann gelöscht.
 
 ### Installieren und selbst bauen
 
@@ -522,7 +529,7 @@ make windows          # caffeinate-x86_64-windows.exe und caffeinate-aarch64-win
 make test-windows     # in Git Bash; als Administrator auch Power Requests und -r
 ```
 
-Ohne make: `zig cc -target x86_64-windows-gnu -O2 -s -o caffeinate.exe caffeinate_win.c -luser32 -ladvapi32`.
+Ohne make: `zig cc -target x86_64-windows-gnu -O2 -s -o caffeinate.exe caffeinate_win.c -luser32 -ladvapi32 -lpowrprof`.
 Jeder andere mingw-w64-gcc oder -clang geht ebenso.
 
 ### Umsetzung
@@ -530,10 +537,11 @@ Jeder andere mingw-w64-gcc oder -clang geht ebenso.
 | Flag | macOS-Assertion | Windows |
 |---|---|---|
 | `-i` | PreventUserIdleSystemSleep (Standard) | Power Request `SystemRequired` |
-| `-d` | PreventUserIdleDisplaySleep | Power Request `DisplayRequired`: der Bildschirm bleibt an |
+| `-d` | PreventUserIdleDisplaySleep | Power Requests `DisplayRequired` (der Bildschirm bleibt an) und `SystemRequired` |
 | `-s` | PreventSystemSleep (nur am Netzteil) | `SystemRequired`, nur am Netz (alle 5 s geprüft) |
 | `-u` | UserIsActive (Standard-Timeout 5 s) | eine Mausbewegung um 0 Pixel (setzt die Leerlaufzeit zurück, weckt den Bildschirm), dann wie `-d` |
 | `-m` | PreventDiskIdle | kein Gegenstück, ohne Wirkung |
+| `-l` | – | `SystemRequired`, dazu im Energieschema Zuklappen „Nichts unternehmen“ und Standby „Nie“, siehe unten |
 | `-r` | – | Windows Update pausieren und Nutzungszeit mitführen, siehe unten |
 
 Die Power Requests zeigt `powercfg /requests` (als Administrator) mit dem Grund, etwa
@@ -557,6 +565,26 @@ sie in einem Pfad mit `%`, verweigert caffeinate den Start, weil cmd den Pfad so
 caffeinate aus cmd.exe aufruft und in Argumenten `&`, `|`, `<`, `>` oder `^` mit `^` schützt, muss sie
 doppelt schützen oder in Anführungszeichen setzen. Aus PowerShell und Git Bash gilt dasselbe wie
 beim direkten Aufruf der Batchdatei.
+
+### Zuklappen unter Windows (`-l`)
+
+Eine Sperre gegen das Zuklappen kennt Windows nicht, nur die Einstellungen des Energieschemas. `-l`
+stellt darin, solange caffeinate läuft, zwei Dinge um, am Netz und im Akkubetrieb: Zuklappen auf
+„Nichts unternehmen“ und den Standby nach Leerlauf auf „Nie“. Administratorrechte braucht es dafür nicht.
+
+- Die alten Werte sichert caffeinate vorher unter `HKCU\SOFTWARE\caffeinate\LidLease` und schreibt sie
+  am Ende zurück, auch beim Abmelden oder Herunterfahren.
+- Wird caffeinate gewaltsam beendet, setzt ein Wächterprozess (ein zweites `caffeinate.exe`) die Werte
+  sofort zurück. Ist auch er weg, tut es das nächste caffeinate, egal mit welcher Option.
+- Einen Wert, den man während des Laufs selbst ändert, lässt caffeinate so und meldet das.
+- Wechselt das Energieschema, zieht caffeinate innerhalb von 5 Sekunden nach und setzt das alte zurück.
+- Laufen mehrere `caffeinate -l`, verwaltet nur eines die Einstellungen, ein anderes übernimmt.
+- Ein zugeklapptes Notebook unter Last gehört nicht in die Tasche: Es wird heiß, und der Akku entlädt sich.
+- Endet caffeinate bei geschlossenem Deckel, holt Windows den Standby beim Zuklappen nicht nach.
+  Es gilt dann wieder die Leerlaufzeit.
+
+Eine Garantie ist das nicht: Auf Notebooks mit Modern Standby gibt es Berichte, dass sie trotz „Nichts
+unternehmen“ schlafen gingen. Vor dem ersten Einsatz also einmal ausprobieren.
 
 ### Windows Update aufhalten (`-r`)
 
@@ -600,11 +628,10 @@ Grenzen:
 
 ### Was caffeinate unter Windows nicht verhindert
 
-- Standby, den man selbst auslöst: Start › Ein/Aus › Energie sparen, den Netzschalter oder das
-  Zuklappen des Laptops. Das gilt ebenso für `-i` auf Linux und dem Mac. Dagegen hilft nur eine Einstellung
-  unter Systemsteuerung › Hardware und Sound › Energieoptionen › „Auswählen, was beim Zuklappen des
-  Computers geschehen soll“ (auf PCs ohne Deckel „Auswählen, was beim Drücken von Netzschaltern
-  geschehen soll“).
+- Standby, den man selbst auslöst: Start › Ein/Aus › Energie sparen oder den Netzschalter, ohne `-l`
+  auch das Zuklappen des Laptops. Das gilt ebenso für `-i` auf Linux und dem Mac. Gegen den Netzschalter
+  hilft nur die Einstellung unter Systemsteuerung › Hardware und Sound › Energieoptionen ›
+  „Auswählen, was beim Drücken von Netzschaltern geschehen soll“.
 - Abmelden: Das tut Windows nicht von selbst. Ein gesperrter Bildschirm hält keine Programme an,
   Terminals laufen dahinter weiter. Mit `-d` bleibt der Bildschirm an, eine Sperre, die beim
   Ausschalten des Bildschirms kommt, bleibt damit aus. Ob ein Bildschirmschoner mit Anmeldung oder
@@ -631,7 +658,9 @@ den Rechner wach hält. Neustarts durch Updates hält es nicht auf.
 ### Tests unter Windows
 
 `tests/windows.sh` läuft in Git Bash. Es prüft Optionen, Meldungen, Exit-Codes, den Start von
-Befehlen (Anführungszeichen, `.cmd` über PATHEXT), `-t` und `-w`. Als Administrator prüft es
+Befehlen (Anführungszeichen, `.cmd` über PATHEXT), `-t`, `-w` und `-l`. Für `-l` ändert es kurz das
+Energieschema (Zurücksetzen nach Ende und nach `taskkill /F`, Übergabe, Schemawechsel, Änderung durch
+den Nutzer) und stellt es danach wieder her. Als Administrator prüft es
 außerdem die Power Requests in `powercfg /requests` und `-r` in der Registry. Dazu gehören das
 Zurücksetzen nach Ende und nach `taskkill /F`, die Übergabe zwischen zwei `caffeinate -r` (auch
 wenn das erste gewaltsam endet), eine längere eigene Pause und eine während des Laufs geänderte
@@ -682,7 +711,7 @@ main, jeweils mit eigener Einleitung. Die Meldungen des Programms bleiben deutsc
 
 `caffeinate_win.c` ist die Windows-Fassung mit demselben Aufbau. Eine Sperre ist ein Power Request,
 der an einem Handle hängt. Gewartet wird in einer einzigen `MsgWaitForMultipleObjects`-Schleife.
-`-r` ist mit Ablaufzeit, Sicherung und einem benannten Mutex als Sperre nachgebaut. `caffeinate.h`
+`-r` und `-l` sind mit Sicherung und einem benannten Mutex als Sperren nachgebaut. `caffeinate.h`
 enthält, was beide teilen: die Assertion-Typen, die Usage-Zeile, die Anleitung und das Einlesen der
 Optionen.
 

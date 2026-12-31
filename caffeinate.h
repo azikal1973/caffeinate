@@ -23,7 +23,7 @@
 /*
  * An "assertion" (Apple's term) is one request to keep something awake. There
  * is one slot per type, that is per command line flag: -i, -d, -s, -l, -u, -m.
- * -l is not Apple's and exists on Linux only.
+ * -l is not Apple's.
  */
 enum { A_IDLE, A_DISPLAY, A_SYSTEM, A_LID, A_USER, A_DISK, A_COUNT };
 
@@ -52,12 +52,12 @@ struct options {
 };
 
 /*
- * The texts for the user: Apple's usage line (Linux adds -l, Windows adds -r,
- * which Apple does not have), the guide behind it, and what caffeinate says
- * when it was started without any argument. German, UTF-8.
+ * The texts for the user: Apple's usage line (plus -l, and -r on Windows, which
+ * Apple does not have), the guide behind it, and what caffeinate says when it
+ * was started without any argument. German, UTF-8.
  */
 #ifdef _WIN32
-# define USAGE_LINE "usage: caffeinate [-dirsu] [-t timeout] [-w Process ID] [command arguments...]\n"
+# define USAGE_LINE "usage: caffeinate [-dilrsu] [-t timeout] [-w Process ID] [command arguments...]\n"
 # define SLEEP_WORD "Standby"
 #else
 # define USAGE_LINE "usage: caffeinate [-dilsu] [-t timeout] [-w Process ID] [command arguments...]\n"
@@ -73,8 +73,9 @@ static const char help_text[] =
 	"Was jede Option sperrt:\n"
 	"  -i   " SLEEP_WORD " bei Leerlauf\n"
 #ifdef _WIN32
-	"  -d   Abschalten des Bildschirms\n"
+	"  -d   Abschalten des Bildschirms, dazu wie -i\n"
 	"  -s   Standby bei Leerlauf, nur am Netzteil\n"
+	"  -l   Standby bei Leerlauf und beim Zuklappen; am Netz und im Akkubetrieb\n"
 	"  -r   Neustart durch Windows Update (Terminal als Administrator)\n"
 #else
 	"  -d   Abdunkeln, Abschalten und Sperren des Bildschirms, dazu wie -i\n"
@@ -90,7 +91,7 @@ static const char help_text[] =
 	"  command ...   die Sperren gelten, solange command läuft\n"
 	"\n"
 #ifdef _WIN32
-	"Nie gesperrt: Standby von Hand (Menü, Netzschalter, Zuklappen), Abmelden,\n"
+	"Nie gesperrt: Standby von Hand (Menü, Netzschalter), Abmelden,\n"
 	"Neustart durch einen Administrator oder ein Installationsprogramm.\n"
 #else
 	"Nie gesperrt: Herunterfahren, Neustart, Abmelden, Sperren von Hand.\n"
@@ -99,7 +100,8 @@ static const char help_text[] =
 	"Beispiele:\n"
 #ifdef _WIN32
 	"  caffeinate -r              kein Standby, kein Neustart durch Windows Update\n"
-	"  caffeinate -dir            alles auf einmal\n"
+	"  caffeinate -l              zugeklappt weiterarbeiten, bis Strg+C\n"
+	"  caffeinate -dilr           alles auf einmal\n"
 #else
 	"  caffeinate -il             zugeklappt weiterarbeiten, bis Strg+C\n"
 	"  caffeinate -l make         zugeklappt bauen\n"
@@ -164,7 +166,7 @@ static bool mac_strtol(const char *s, long *out)
 static int parse_options(int argc, char **argv, struct options *o)
 {
 #ifdef _WIN32
-	static const char optstring[] = "+:mdhirsut:w:";
+	static const char optstring[] = "+:mdhilrsut:w:";
 #else
 	static const char optstring[] = "+:mdhilsut:w:";
 #endif
@@ -189,7 +191,7 @@ static int parse_options(int argc, char **argv, struct options *o)
 		case 'd': o->want[A_DISPLAY] = true; break;
 		case 'h': put_text(false, help_text); return EXIT_SUCCESS;
 		case 'i': o->want[A_IDLE] = true; break;
-		case 'l': o->want[A_LID] = true; break;	/* only in the Linux optstring */
+		case 'l': o->want[A_LID] = true; break;
 		case 'r': o->update = true; break;	/* only in the Windows optstring */
 		case 's': o->want[A_SYSTEM] = true; break;
 		case 'u': o->want[A_USER] = true; break;

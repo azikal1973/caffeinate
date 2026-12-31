@@ -15,7 +15,7 @@ Unter Linux:
 Unter Windows:
 .br
 .B caffeinate
-.RB [ \-dirsu ]
+.RB [ \-dilrsu ]
 .RB [ \-t
 .IR timeout ]
 .RB [ \-w
@@ -212,7 +212,7 @@ als SystemRequired,
 .B \-s
 nur am Netz (alle 5 Sekunden geprueft),
 .B \-d
-als DisplayRequired.
+als DisplayRequired und SystemRequired.
 .B \-u
 setzt mit einer Mausbewegung um 0 Pixel die Leerlaufzeit zurueck, weckt so
 den Bildschirm und haelt ihn dann an wie
@@ -277,12 +277,26 @@ verwaltet nur eines die Einstellungen, die anderen warten und uebernehmen,
 wenn es endet. Auf verwalteten Rechnern (Intune, Gruppenrichtlinie mit
 Fristen) setzt sich die Frist der Organisation durch.
 .PP
+.B \-l
+stellt im aktiven Energieschema das Zuklappen auf \(dqNichts unternehmen\(dq und
+den Standby nach Leerlauf auf \(dqNie\(dq, am Netz und im Akkubetrieb, und haelt
+zusaetzlich SystemRequired. Die alten Werte werden vorher unter
+.B HKCU\eSOFTWARE\ecaffeinate
+gesichert und am Ende zurueckgeschrieben; nach einem gewaltsamen Ende tut das
+ein Waechterprozess, notfalls das naechste
+.BR caffeinate .
+Selbst geaenderte Werte bleiben, ein Wechsel des Energieschemas wird
+nachgezogen. Administratorrechte braucht
+.B \-l
+nicht.
+.PP
 Unter Windows verhindert
 .BR caffeinate ,
 auch mit
 .BR \-s ,
-keinen Standby, den man selbst ausloest (Energie sparen, Netzschalter,
-Zuklappen des Deckels), so wie
+keinen Standby, den man selbst ausloest (Energie sparen, Netzschalter, ohne
+.B \-l
+auch Zuklappen des Deckels), so wie
 .B \-i
 unter Linux und macOS. Neustarts durch einen Administrator oder einen
 Installer haelt es ebenfalls nicht auf. Installation,

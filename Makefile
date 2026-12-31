@@ -60,7 +60,7 @@ windows: $(WIN_ARCHS:%=caffeinate-%-windows.exe)
 
 caffeinate-%-windows.exe: caffeinate_win.c caffeinate.h
 	$(ZIG) cc -target $*-windows-gnu $(WIN_CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -s \
-		-o $@ caffeinate_win.c -luser32 -ladvapi32
+		-o $@ caffeinate_win.c -luser32 -ladvapi32 -lpowrprof
 
 test-windows: caffeinate-x86_64-windows.exe
 	sh tests/windows.sh ./caffeinate-x86_64-windows.exe
