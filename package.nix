@@ -4,7 +4,7 @@
 
 stdenv.mkDerivation {
   pname = "caffeinate";
-  version = "0.3.0.1";
+  version = "0.4.0.0";
 
   # only the sources, not a binary that may already sit in the working directory
   src = lib.fileset.toSource {

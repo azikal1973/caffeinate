@@ -37,8 +37,14 @@ check() {	# description, expected, actual
 crlf() { tr -d '\r'; }
 
 out=$("$C" -h 2>&1 | crlf)
-check "-h: Usage-Text" "$USAGE" "$out"
-"$C" -h 2>/dev/null; check "-h: Exit 0" 0 "$?"
+check "-h: Usage-Text" "$USAGE" "$(echo "$out" | head -n 1)"
+"$C" -h >/dev/null 2>&1; check "-h: Exit 0" 0 "$?"
+for flag in i d s r u m t w; do
+	check "-h: the guide explains -$flag" 1 "$(echo "$out" | grep -c -- "^  -$flag ")"
+done
+check "--help: same text as -h" "$out" "$("$C" --help 2>&1 | crlf)"
+"$C" --help >/dev/null 2>&1; check "--help: exit 0" 0 "$?"
+check "--help of the command stays the command's" "--help" "$("$C" cmd /c echo --help 2>/dev/null | crlf)"
 
 out=$("$C" -x 2>&1 | crlf | head -n 1)
 check "-x: Meldung" "caffeinate: illegal option -- x" "$out"

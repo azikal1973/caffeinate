@@ -9,7 +9,7 @@
 #   make install     install binary and man page under PREFIX (default ~/.local)
 #   make uninstall   remove them again
 
-VERSION = 0.3.0.1
+VERSION = 0.4.0.0
 
 PREFIX  ?= $(HOME)/.local
 BINDIR  ?= $(PREFIX)/bin

@@ -103,6 +103,8 @@
 #define FOREVER         (-1LL)	/* "no deadline", for every timestamp below */
 #define MAX_TIMEOUT_S   3155760000ULL	/* 100 years; anything longer counts as infinite */
 #define CMDLINE_MAX     32768	/* longest command line Windows accepts, in UTF-16 units */
+#define TEXT_MAX        4096	/* longest text put_text() is given, in UTF-8 bytes */
+_Static_assert(sizeof help_text <= TEXT_MAX, "the guide no longer fits put_text()");
 
 /* Set by CAFFEINATE_DEBUG: trace every step on stderr */
 static bool debug;
@@ -151,17 +153,38 @@ static long long earlier(long long a, long long b)
 }
 
 /*
- * One line on stderr, "caffeinate: " in front. The text is UTF-8. A console
- * gets it as UTF-16, so umlauts come out right whatever its code page; a file
- * or pipe gets the UTF-8 bytes.
+ * UTF-8 text to stderr or stdout. A console gets it as UTF-16, so umlauts come
+ * out right whatever its code page; a file or pipe gets the UTF-8 bytes.
  */
+static void put_text(bool err, const char *utf8)
+{
+	wchar_t wide[TEXT_MAX];
+	FILE *f = err ? stderr : stdout;
+	HANDLE h = GetStdHandle(err ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+	DWORD mode, done;
+
+	fflush(f);
+	if (h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
+		int len = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wide, TEXT_MAX);
+		if (len > 0 && WriteConsoleW(h, wide, (DWORD)len - 1, &done, NULL))
+			return;
+	}
+	fputs(utf8, f);
+}
+
+/* Is stderr a console? (Git Bash's own window is a pipe, not a console) */
+static bool at_terminal(void)
+{
+	DWORD mode;
+
+	return GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode) != 0;
+}
+
+/* One line on stderr, "caffeinate: " in front */
 __attribute__((format(printf, 1, 2)))
 static void say(const char *fmt, ...)
 {
 	char buf[1024];
-	wchar_t wide[1024];
-	HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
-	DWORD mode, done;
 	va_list ap;
 	int n = snprintf(buf, sizeof buf, NAME ": ");
 
@@ -169,14 +192,7 @@ static void say(const char *fmt, ...)
 	vsnprintf(buf + n, sizeof buf - (size_t)n - 1, fmt, ap);
 	va_end(ap);
 	strcat(buf, "\n");	/* the -1 above left room for it */
-
-	fflush(stderr);
-	if (h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
-		int len = MultiByteToWideChar(CP_UTF8, 0, buf, -1, wide, 1024);
-		if (len > 0 && WriteConsoleW(h, wide, (DWORD)len - 1, &done, NULL))
-			return;
-	}
-	fputs(buf, stderr);
+	put_text(true, buf);
 }
 
 /*
@@ -1520,6 +1536,7 @@ int main(void)
 		if (!have_cmd)
 			return EXIT_FAILURE;
 	}
+	greet(argc);
 
 	int exit_code = EXIT_SUCCESS;
 	bool stopped = false;

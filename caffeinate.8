@@ -1,11 +1,11 @@
-.TH CAFFEINATE 8 "Oktober 2026" "caffeinate 0.3.0.1" "System Manager's Manual"
+.TH CAFFEINATE 8 "Dezember 2026" "caffeinate 0.4.0.0" "System Manager's Manual"
 .SH NAME
 caffeinate \- verhindert, dass das System im Auftrag eines Programms schlafen geht
 .SH SYNOPSIS
 Unter Linux:
 .br
 .B caffeinate
-.RB [ \-disu ]
+.RB [ \-dilsu ]
 .RB [ \-t
 .IR timeout ]
 .RB [ \-w
@@ -41,10 +41,15 @@ endet: durch Strg+C, nach
 .B \-t
 oder mit dem Ende von
 .BR \-w .
+Wird
+.B caffeinate
+ganz ohne Argumente an einem Terminal gestartet, gibt es zusaetzlich die
+Anleitung aus; in Skripten und Diensten bleibt es still.
 .SH OPTIONEN
 .TP
 .B \-d
-Verhindert, dass der Bildschirm abdunkelt, abschaltet oder sperrt.
+Verhindert, dass der Bildschirm abdunkelt, abschaltet oder sperrt. Wie auf
+dem Mac ruht das System dabei auch nicht wegen Leerlaufs.
 .TP
 .B \-i
 Verhindert den Ruhezustand bei Leerlauf. Der Bildschirm darf abschalten.
@@ -64,15 +69,27 @@ eine ungueltige Option. Siehe
 .BR WINDOWS .
 .TP
 .B \-s
-Verhindert System-Sleep, auch einen ausdruecklich angeforderten. Gilt nur
-am Netzteil; der Netzstatus wird alle 5 Sekunden geprueft. Das Zuklappen
-des Deckels wirkt in der Standardeinstellung von logind trotzdem. Unter
-Windows wirkt
+Verhindert System-Sleep, auch einen ausdruecklich angeforderten (er laesst
+sich dann nur mit Admin-Passwort erzwingen). Gilt nur am Netzteil; der
+Netzstatus wird alle 5 Sekunden geprueft. Das Zuklappen des Deckels wirkt in
+der Standardeinstellung von logind trotzdem, dafuer gibt es
+.BR \-l .
+Unter Windows wirkt
 .B \-s
 wie
 .BR \-i ,
 nur am Netz; einen ausdruecklich angeforderten Standby verhindert es dort
 nicht.
+.TP
+.B \-l
+Der Deckel darf zugeklappt werden: Der Rechner arbeitet weiter, am Netzteil
+wie im Akkubetrieb. Unter Linux wird auch ein ausdruecklich angeforderter
+Ruhezustand abgelehnt oder verlangt das Admin-Passwort, solange die Sperre
+gilt; unter Windows bleibt er moeglich, siehe
+.BR WINDOWS .
+Endet die Sperre bei geschlossenem Deckel, wird der Ruhezustand nicht
+nachgeholt. Ein zugeklapptes Notebook unter Last wird in einer Tasche heiss.
+Diese Option gibt es bei Apple nicht.
 .TP
 .B \-u
 Meldet den Nutzer als aktiv (weckt den Bildschirm) und verhindert
@@ -102,8 +119,8 @@ beendet ist; gibt es ihn nicht, endet
 .B caffeinate
 sofort. Wird ignoriert, wenn ein command angegeben ist.
 .TP
-.B \-h
-Gibt die Usage aus.
+.BR \-h ", " \-\-help
+Gibt die Usage und darunter eine Anleitung aus (Apple: nur die Usage).
 .SH COMMAND
 Unter Linux wird wie bei Apple
 .B caffeinate
@@ -143,6 +160,14 @@ Am Netz ist der Rechner, wenn eine Stromquelle online meldet oder kein
 Akku entlaedt; ein USB-C-Port, der selbst ein Geraet speist, zaehlt nicht.
 Die Sperre braucht die Erlaubnis von logind (polkit); ohne lokale Sitzung,
 etwa ueber SSH, haben sie in der Standardeinstellung nur Administratoren.
+.TP
+.B \-l
+logind-Inhibitor
+.IR sleep:handle\-lid\-switch ,
+unabhaengig von der Stromquelle. Der zweite Teil wird in der
+Standardeinstellung nur lokalen Sitzungen erlaubt, ueber SSH schlaegt
+.B \-l
+fehl.
 .PP
 Ohne Session-Bus (TTY, SSH) oder ohne passenden Desktop-Dienst wird der
 logind-Inhibitor
@@ -303,6 +328,9 @@ Bildschirm eine Stunde anlassen; Strg+C beendet vorher.
 .TP
 .B caffeinate \-w 4712
 Wach bleiben, bis Prozess 4712 endet.
+.TP
+.B caffeinate \-l make
+Bei zugeklapptem Notebook weiterbauen, solange make laeuft.
 .TP
 .B caffeinate \-r
 Unter Windows, im Terminal als Administrator: kein Standby und kein

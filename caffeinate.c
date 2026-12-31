@@ -1,15 +1,15 @@
 /*
  * caffeinate - a Linux clone of macOS caffeinate(8)
  *
- *   caffeinate [-disu] [-t timeout] [-w Process ID] [command arguments...]
+ *   caffeinate [-dilsu] [-t timeout] [-w Process ID] [command arguments...]
  *
  * WHAT IT DOES
  *
  * Keeps the machine awake for as long as it runs: forever, for -t seconds,
  * until process -w exits, or until the given command finishes. macOS calls
  * such a request a "power assertion", Linux an "inhibitor lock". This program
- * takes Apple's five assertion types and maps each one to whatever the
- * running system offers:
+ * takes Apple's five assertion types, and -l for the lid, and maps each one to
+ * whatever the running system offers:
  *
  *   -i  PreventUserIdleSystemSleep   -> org.freedesktop.PowerManagement.Inhibit
  *                                       (else SessionManager, flag "suspend")
@@ -18,7 +18,10 @@
  *                                       org.xfce.ScreenSaver; else
  *                                       SessionManager, flag "idle")
  *   -s  PreventSystemSleep (AC only) -> logind inhibitor "sleep"
- *   -u  UserIsActive                 -> ScreenSaver.SimulateUserActivity,
+ *   -l  PreventLidSleep (not Apple's) -> logind inhibitor
+ *                                       "sleep:handle-lid-switch", on mains and
+ *                                       on battery: the lid may be closed
+ *   -u  UserIsActive                -> ScreenSaver.SimulateUserActivity,
  *                                       then the same as -d
  *   -m  PreventDiskIdle              -> no counterpart; accepted, does nothing
  *
@@ -82,6 +85,8 @@
  * Behaviour follows Apple's caffeinate.c (PowerManagement project), not just
  * its man page; where the two disagree, the code wins:
  *   - with no assertion flag, -i is assumed; -h prints the usage (exit 0)
+ *   - ours, not Apple's: -l; -h and --help also print a guide, and it appears
+ *     when caffeinate is started at a terminal without any argument
  *   - -t/-w are parsed with strtol(..., 0); -t 0 means "no timeout"
  *   - -t applies per assertion; with a command, caffeinate still runs until
  *     the command ends
@@ -92,7 +97,7 @@
  *
  * READING GUIDE
  *
- *   caffeinate.h         assertion types, usage, option parsing (shared
+ *   caffeinate.h         assertion types, usage, guide, option parsing (shared
  *                        with the Windows version, caffeinate_win.c)
  *   Assertions           backend tables, per-assertion state
  *   Helpers              time, UTF-8, fd hygiene
@@ -136,6 +141,17 @@
 #include <unistd.h>
 
 #include "caffeinate.h"
+
+/* The two things caffeinate.h asks of us for its texts */
+static void put_text(bool err, const char *utf8)
+{
+	fputs(utf8, err ? stderr : stdout);
+}
+
+static bool at_terminal(void)
+{
+	return isatty(STDERR_FILENO);
+}
 
 /*
  * Older kernel headers (musl, RHEL 8) lack these syscall numbers. They are the
@@ -1262,8 +1278,8 @@ static struct bus *get_sys_bus(void)
 }
 
 /*
- * Take an inhibitor lock ("idle" or "sleep") from logind, elogind or
- * ConsoleKit2. Returns the fd that holds the lock (CLOEXEC), or -1 with the
+ * Take an inhibitor lock ("idle", "sleep" or several of them joined by ':')
+ * from logind, elogind or ConsoleKit2. Returns the fd that holds the lock (CLOEXEC), or -1 with the
  * cause in "reason".
  */
 static int logind_inhibit(const char *what)
@@ -1801,6 +1817,12 @@ static bool create_one(int type, bool first)
 			return false;
 		}
 		return update_system_assertion();
+	case A_LID:
+		/* A desktop that handles the lid itself (KDE) then asks logind to
+		 * suspend: "sleep" refuses that. Without such a desktop logind acts on
+		 * the lid switch and ignores "sleep" locks: "handle-lid-switch". */
+		a->fd = logind_inhibit("sleep:handle-lid-switch");
+		return a->fd >= 0;
 	case A_DISK:
 		/* no counterpart on Linux: accepted, nothing to do */
 		return true;
@@ -2171,6 +2193,7 @@ int main(int argc, char **argv)
 		release_all();
 		return EXIT_FAILURE;
 	}
+	greet(argc);
 
 	int exit_code = EXIT_SUCCESS, term_sig = 0;
 

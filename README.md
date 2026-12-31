@@ -1,6 +1,6 @@
 # caffeinate für Linux und Windows
 
-Version 0.3.0.1
+Version 0.4.0.0
 
 Nachbau von macOS-`caffeinate(8)` in C. Parameter und Verhalten folgen Apples
 Quellcode (PowerManagement/caffeinate), sodass man zwischen Mac, Linux und Windows
@@ -16,7 +16,7 @@ Die Windows-Fassung wird mit zig zu einer einzelnen `.exe` gebaut, siehe
 [Erste Schritte unter Windows 11](#erste-schritte-unter-windows-11).
 
 ```
-caffeinate [-disu] [-t timeout] [-w Process ID] [command arguments...]
+caffeinate [-dilsu] [-t timeout] [-w Process ID] [command arguments...]
 ```
 
 ## Benutzung
@@ -27,9 +27,44 @@ caffeinate -t 3600         # eine Stunde lang, Strg+C beendet vorher
 caffeinate -d              # auch der Bildschirm bleibt an
 caffeinate -i make         # solange make läuft
 caffeinate -w 4711         # bis Prozess 4711 endet
+caffeinate -l              # Notebook zuklappen erlaubt (nur Linux)
+caffeinate -l make         # zugeklappt weiterbauen, solange make läuft
+caffeinate --help          # Anleitung: was jede Option sperrt (auch -h)
 ```
 
 **Beenden:** Strg+C im Terminal, in dem caffeinate läuft. Alle Sperren sind dann weg.
+
+**Ohne Argumente** verhält sich caffeinate wie auf dem Mac: Es gilt `-i`. Wer es so an einem Terminal
+startet, bekommt zusätzlich die Anleitung zu sehen. In Skripten und Diensten bleibt es still.
+
+### Was sperrt was?
+
+| Aufruf | Ruhezustand bei Leerlauf | Bildschirm bleibt an | Deckel zuklappen | Gilt |
+|---|---|---|---|---|
+| `caffeinate` / `-i` | gesperrt | nein | nein | Netz und Akku |
+| `-d` | gesperrt | ja | nein | Netz und Akku |
+| `-s` | gesperrt, auch der verlangte | nein | nicht sicher | nur Netz |
+| `-l` | gesperrt, auch der verlangte | nein | gesperrt | Netz und Akku |
+| `-di` | gesperrt | ja | nein | Netz und Akku |
+| `-il` | gesperrt, auch der verlangte | nein | gesperrt | Netz und Akku |
+| `-dil` | gesperrt, auch der verlangte | ja | gesperrt | Netz und Akku |
+
+Nie gesperrt werden Herunterfahren, Neustart, Abmelden und das Sperren des Bildschirms von Hand.
+Für zugeklapptes Arbeiten ist `-il` richtig, `-d` kostet dort nur Strom.
+
+### Mit zugeklapptem Deckel weiterarbeiten (`-l`)
+
+`-l` gibt es bei Apple nicht. Solange caffeinate läuft, geht der Rechner beim Zuklappen nicht in den
+Ruhezustand, **am Netzteil wie im Akkubetrieb**. Dabei gilt:
+
+- Auch der Standby aus dem Menü wird abgelehnt oder verlangt das Admin-Passwort, bis caffeinate endet.
+- KDE fordert beim Zuklappen weiterhin den Standby an, wenn die Energieeinstellungen ihn vorsehen.
+  logind lehnt ab, der Rechner läuft weiter. Beim Aufklappen kann aber eine Passwortabfrage für den
+  Standby auf dem Bildschirm stehen: einfach abbrechen.
+- Ein zugeklapptes Notebook unter Last gehört nicht in die Tasche: Es wird heiß.
+- Im Akkubetrieb entlädt sich der Akku weiter.
+- Endet caffeinate bei geschlossenem Deckel, holt der Rechner den Ruhezustand nicht von selbst nach.
+  Es gilt dann die Leerlauf-Einstellung des Desktops.
 
 ## Installieren
 
@@ -110,6 +145,7 @@ polkit lehnt elogind jeden außer root ab, caffeinate meldet dann
 | `-i` | PreventUserIdleSystemSleep (Standard) | `org.freedesktop.PowerManagement.Inhibit` (KDE, XFCE), sonst `org.gnome.SessionManager` (Flag suspend) |
 | `-d` | PreventUserIdleDisplaySleep | `org.freedesktop.ScreenSaver.Inhibit`, auf XFCE xfce4-power-manager, sonst `org.gnome.SessionManager` (Flag idle) |
 | `-s` | PreventSystemSleep (nur am Netzteil) | logind-Inhibitor `sleep`, nur am Netz |
+| `-l` | (nicht bei Apple) | logind-Inhibitor `sleep:handle-lid-switch`, am Netz und im Akkubetrieb |
 | `-u` | UserIsActive (Standard-Timeout 5 s) | `ScreenSaver.SimulateUserActivity` + wie `-d` |
 | `-m` | PreventDiskIdle | kein Gegenstück, ohne Wirkung |
 
@@ -140,7 +176,10 @@ D-Bus und X11 spricht caffeinate direkt auf dem Socket, libdbus und Xlib werden 
 
 Wo Apples Manpage und Apples Code sich widersprechen, folgt dieser Nachbau dem Code:
 
-- Ohne Assertion-Flag gilt `-i`. `-h` gibt die Usage aus (Exit 0).
+- Ohne Assertion-Flag gilt `-i`.
+- `-h` und `--help` geben die Usage und darunter eine Anleitung aus (Exit 0), Apple nur die Usage.
+  Ganz ohne Argumente erscheint die Anleitung an einem Terminal ebenfalls. Beides ist eine Zugabe
+  dieses Nachbaus, ebenso `-l`.
 - `-t` und `-w` werden mit `strtol(…, 0)` gelesen: `0x10` = 16, `10abc` = 10, `abc` = Fehler.
 - `-t 0` heißt „kein Timeout“.
 - `-t` mit command: Die Sperren enden nach dem Timeout, das command läuft weiter. Die Manpage sagt dagegen „ignoriert“.
@@ -178,6 +217,11 @@ der Standardeinstellung haben sie root und Nutzer mit lokaler Sitzung. Wer nur �
 müsste ein Admin-Passwort eingeben, `-s` schlägt dann fehl. Die `idle`-Sperre von `-i`, `-d` und `-u`
 darf jeder anlegen, solange polkit überhaupt läuft.
 
+`-l` braucht zusätzlich `org.freedesktop.login1.inhibit-handle-lid-switch`, in der Standardeinstellung
+nur für lokale Sitzungen: Über SSH schlägt `-l` fehl. Beide Teile der Sperre sind nötig. Ein Desktop,
+der den Deckel selbst auswertet (KDE), bittet logind um den Ruhezustand und wird an `sleep` abgewiesen.
+Ohne so einen Desktop wertet logind den Deckel selbst aus und beachtet dabei nur `handle-lid-switch`.
+
 Die `idle`-Sperre bei logind beachten nicht alle: Steht ein Rechner am GNOME-Anmeldebildschirm, legt
 ihn dessen Energieverwaltung trotzdem schlafen. Wer dort über SSH arbeitet, braucht `-s` als root.
 
@@ -193,6 +237,7 @@ gleich ist.
 # systemd; unter elogind heißt das Programm elogind-inhibit
 systemd-inhibit --what=idle make                           # die Sperre von caffeinate -i ohne Desktop
 systemd-inhibit --what=sleep make                          # wie caffeinate -s, aber auch im Akkubetrieb
+systemd-inhibit --what=sleep:handle-lid-switch make        # wie caffeinate -l
 systemd-inhibit --what=idle sleep infinity                 # ohne Befehl, bis Strg+C
 systemd-inhibit --what=idle sleep 3600                     # wie -t 3600
 systemd-inhibit --what=idle tail --pid=4711 -f /dev/null   # wie -w 4711 (GNU tail)
@@ -251,7 +296,7 @@ Soll der Rechner nie von selbst schlafen, gehört das in die Energieeinstellunge
 
 caffeinate nimmt einem die Wahl des Werkzeugs ab: Es fragt den Dienst, der auf dem laufenden Desktop
 zuständig ist, und nimmt logind, wenn keiner da ist. Dazu kommen `-t` neben einem command, `-w`, `-s`
-nur am Netzteil und das Neuanlegen der Sperre, wenn der Dienst neu startet. Skripte laufen unverändert
+nur am Netzteil, `-l` für den Deckel und das Neuanlegen der Sperre, wenn der Dienst neu startet. Skripte laufen unverändert
 auf dem Mac.
 
 ## Windows
@@ -601,7 +646,8 @@ ARM64 mit Administratorrechten.
   auf einem Desktop keine echten Sperren an.
 - `tests/dbus.sh` startet einen privaten dbus-daemon mit Mock-Diensten und prüft, welche Sperre wo
   angelegt und wieder freigegeben wird: KDE, XFCE, GNOME, logind, ConsoleKit2, Neustart eines Dienstes,
-  Ende des Session-Busses, ignorierte Signale, Netzteil-Erkennung. Es braucht `dbus-daemon` und python3 mit PyGObject, für
+  Ende des Session-Busses, ignorierte Signale, Netzteil-Erkennung, die Deckel-Sperre (`-l`) und die
+  Anleitung beim Start ohne Argumente. Es braucht `dbus-daemon` und python3 mit PyGObject, für
   die Netzteil-Tests außerdem `unshare`. Was fehlt, wird übersprungen. Der echte Session- und System-Bus
   bleiben unberührt.
 - `tests/x11.sh` startet Xvfb mit Cookie-Anmeldung und prüft, dass `-d` den Bildschirmschoner des
@@ -637,7 +683,8 @@ main, jeweils mit eigener Einleitung. Die Meldungen des Programms bleiben deutsc
 `caffeinate_win.c` ist die Windows-Fassung mit demselben Aufbau. Eine Sperre ist ein Power Request,
 der an einem Handle hängt. Gewartet wird in einer einzigen `MsgWaitForMultipleObjects`-Schleife.
 `-r` ist mit Ablaufzeit, Sicherung und einem benannten Mutex als Sperre nachgebaut. `caffeinate.h`
-enthält, was beide teilen: die Assertion-Typen, die Usage-Zeile und das Einlesen der Optionen.
+enthält, was beide teilen: die Assertion-Typen, die Usage-Zeile, die Anleitung und das Einlesen der
+Optionen.
 
 ## Lizenz
 

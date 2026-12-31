@@ -125,6 +125,42 @@ has "-i: PowerManagement.Inhibit" "^pm /org/freedesktop/PowerManagement/Inhibit 
 has "-i: UnInhibit am Ende" "^pm .* UnInhibit 1\$"
 hasnt "-i: ScreenSaver bleibt unberuehrt" "^ss "
 
+# no argument at all: at a terminal the guide appears, the lock is taken all the
+# same; elsewhere (scripts, services) caffeinate stays silent
+at_tty() {	# run caffeinate without arguments on a terminal, print what it wrote
+	timeout 20 python3 -c '
+import os, pty, select, signal, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:2])
+out = b""
+end = time.time() + 3
+while time.time() < end:
+    if select.select([fd], [], [], 0.1)[0]:
+        try:
+            out += os.read(fd, 4096)
+        except OSError:
+            break
+os.kill(pid, signal.SIGINT)
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors="replace").replace("\r", ""))
+' "$C"
+}
+: > "$LOG"
+out=$(at_tty)
+check "no argument at a terminal: the guide" 1 "$(echo "$out" | grep -c -- '^  -l ')"
+check "no argument at a terminal: what runs now" 1 "$(echo "$out" | grep -c 'läuft jetzt mit -i')"
+has "no argument at a terminal: the lock of -i" "^pm .* Inhibit "
+: > "$LOG"
+"$C" 2> "$T/err" &
+cpid=$!
+pids="$pids $cpid"
+has "no argument, no terminal: the lock of -i" "^pm .* Inhibit "
+sleep 0.3
+check "no argument, no terminal: silent" "" "$(cat "$T/err")"
+kill -TERM "$cpid"
+wait "$cpid" 2>/dev/null
+
 : > "$LOG"
 "$C" -d -u -t 1
 has "-d: ScreenSaver.Inhibit unter dem Pfad der Spezifikation" "^ss /org/freedesktop/ScreenSaver Inhibit cookie=[0-9]* app=caffeinate "
@@ -257,6 +293,39 @@ has "ohne Desktop-Dienst: fd am Ende geschlossen" "^login1 released idle\$"
 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent "$C" -d -t 1
 has "ohne Session-Bus: logind idle" "^login1 Inhibit what=idle "
 has "ohne Session-Bus: fd am Ende geschlossen" "^login1 released idle\$"
+
+# ---------------------------------------------------------------- -l, the lid
+# one lock for suspend and lid switch: without "sleep" a desktop that handles the
+# lid itself still suspends, without "handle-lid-switch" logind does
+: > "$LOG"
+"$C" -l -t 1
+check "-l: exit 0" 0 "$?"
+has "-l: logind lock on sleep and lid switch" "^login1 Inhibit what=sleep:handle-lid-switch who=caffeinate mode=block why=caffeinate asserting for 1 secs\$"
+has "-l: fd closed at the end" "^login1 released sleep:handle-lid-switch\$"
+hasnt "-l: no idle lock besides it" "what=idle"
+
+: > "$LOG"
+"$C" -l sh -c 'sleep 0.5; exit 3'
+check "-l command: exit status of the command" 3 "$?"
+has "-l command: lock in the name of the command" "^login1 Inhibit what=sleep:handle-lid-switch who=caffeinate mode=block why=caffeinate asserting on behalf of 'sh' (pid [0-9]*)\$"
+has "-l command: released after it" "^login1 released sleep:handle-lid-switch\$"
+
+# -u without -t ends after 5 s; that must not carry over to the lid lock
+: > "$LOG"
+"$C" -u -l &
+cpid=$!
+pids="$pids $cpid"
+has "-u -l: lid lock taken" "^login1 Inhibit what=sleep:handle-lid-switch "
+if waitlog "^login1 released idle\$" 1 80; then
+	echo "ok   -u -l: -u ends after its 5 s"
+else
+	echo "FAIL -u -l: -u ends after its 5 s"
+	fail=1
+fi
+sleep 0.5
+hasnt "-u -l: the lid lock stays" "released sleep:handle-lid-switch"
+kill -TERM "$cpid"
+wait "$cpid" 2>/dev/null
 
 # ---------------------------------------------------------------- ignored signals (nohup)
 : > "$LOG"
@@ -419,6 +488,15 @@ if [ -n "$UNSHARE" ] && $UNSHARE sh -c 'mount --bind "$1" /sys/class/power_suppl
 	fi
 	kill -TERM "$cpid" 2>/dev/null
 	wait "$cpid" 2>/dev/null
+	rm -rf "$P"/*
+
+	# -l does not ask for the power supply
+	: > "$LOG"
+	dev AC type=Mains online=0
+	dev BAT0 type=Battery status=Discharging
+	# shellcheck disable=SC2016
+	$UNSHARE sh -c 'mount --bind "$1" /sys/class/power_supply && shift && exec "$@"' sh "$P" "$C" -l -t 1
+	has "-l on battery: lock taken" "^login1 Inhibit what=sleep:handle-lid-switch "
 else
 	echo "skip -s und das Netzteil: unshare mit Mount-Namespace nicht moeglich"
 fi
@@ -486,6 +564,9 @@ m=$mock_pid
 out=$("$C" -i -t 1 2>&1)
 check "logind lehnt ab: Exit 1" 1 "$?"
 check "logind lehnt ab: Grund" "caffeinate: org.freedesktop.login1.Manager.Inhibit: Permission denied (polkit fehlt oder erlaubt die Sperre nicht)" "$(echo "$out" | head -n 1)"
+out=$("$C" -l -t 1 2>&1)
+check "-l refused: exit 1" 1 "$?"
+check "-l refused: message" "Failed to create PreventLidSleep assertion" "$(echo "$out" | tail -n 1)"
 stop "$m"
 
 out=$(DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent "$C" -s -t 1 2>&1)

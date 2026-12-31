@@ -6,7 +6,7 @@ C=${1:-./caffeinate}
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent
 export XDG_RUNTIME_DIR=/nonexistent
 unset DISPLAY WAYLAND_DISPLAY
-USAGE='usage: caffeinate [-disu] [-t timeout] [-w Process ID] [command arguments...]'
+USAGE='usage: caffeinate [-dilsu] [-t timeout] [-w Process ID] [command arguments...]'
 fail=0
 
 check() {	# description, expected, actual
@@ -20,7 +20,19 @@ check() {	# description, expected, actual
 
 out=$("$C" -h 2>&1); rc=$?
 check "-h: Exit 0" 0 "$rc"
-check "-h: Usage-Text" "$USAGE" "$out"
+check "-h: Usage-Text" "$USAGE" "$(echo "$out" | head -n 1)"
+for flag in i d s l u m t w; do
+	check "-h: the guide explains -$flag" 1 "$(echo "$out" | grep -c -- "^  -$flag ")"
+done
+
+long=$("$C" --help 2>&1); rc=$?
+check "--help: exit 0" 0 "$rc"
+check "--help: same text as -h" "$out" "$long"
+long=$("$C" -d --help 2>&1); rc=$?
+check "--help after an option: exit 0" 0 "$rc"
+check "--help after an option: same text" "$out" "$long"
+check "--help of the command stays the command's" "--help" "$("$C" -i printf '%s\n' --help 2>/dev/null)"
+check "an error prints the usage line only" 2 "$("$C" -x 2>&1 | wc -l | tr -d ' ')"
 
 out=$("$C" -x 2>&1); rc=$?
 check "-x: Exit 1" 1 "$rc"
