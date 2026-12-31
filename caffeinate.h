@@ -80,7 +80,7 @@ static const char help_text[] =
 #else
 	"  -d   Abdunkeln, Abschalten und Sperren des Bildschirms, dazu wie -i\n"
 	"  -s   jeden Ruhezustand, auch den verlangten; nur am Netzteil\n"
-	"  -l   jeden Ruhezustand, auch beim Zuklappen; am Netz und im Akkubetrieb\n"
+	"  -l   jeden Ruhezustand, auch beim Zuklappen; am Netz und im Akku bis 5 %\n"
 #endif
 	"  -u   weckt den Bildschirm und wirkt wie -d, ohne -t nur 5 Sekunden\n"
 	"  -m   nichts (nur am Mac: Festplatte)\n"
@@ -104,7 +104,7 @@ static const char help_text[] =
 	"  caffeinate -l              zugeklappt weiterarbeiten, bis Strg+C\n"
 	"  caffeinate -dilr           alles auf einmal\n"
 #else
-	"  caffeinate -il             zugeklappt weiterarbeiten, bis Strg+C\n"
+	"  caffeinate -il             zugeklappt weiterarbeiten, auch bei Stromausfall\n"
 	"  caffeinate -l make         zugeklappt bauen\n"
 	"  caffeinate -dil            alles: Bildschirm an, auch zugeklappt wach\n"
 #endif

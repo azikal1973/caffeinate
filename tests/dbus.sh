@@ -681,6 +681,89 @@ if [ -n "$UNSHARE" ] && $UNSHARE sh -c 'mount --bind "$1" /sys/class/power_suppl
 	# shellcheck disable=SC2016
 	$UNSHARE sh -c 'mount --bind "$1" /sys/class/power_supply && shift && exec "$@"' sh "$P" "$C" -l -t 1
 	has "-l on battery: lock taken" "^login1 Inhibit what=sleep:handle-lid-switch "
+
+	# a power failure while both run: -s gives its lock up, -l keeps its
+	: > "$LOG"
+	dev AC type=Mains online=1
+	dev BAT0 type=Battery status=Charging
+	# shellcheck disable=SC2016
+	$UNSHARE sh -c 'mount --bind "$1" /sys/class/power_supply && shift && exec "$@"' sh "$P" "$C" -s -l &
+	cpid=$!
+	pids="$pids $cpid"
+	has "power failure, before: -l holds" "^login1 Inhibit what=sleep:handle-lid-switch "
+	has "power failure, before: -s holds" "^login1 Inhibit what=sleep who=caffeinate "
+	dev AC type=Mains online=0
+	dev BAT0 type=Battery status=Discharging
+	if waitlog "^login1 released sleep\$" 1 70; then
+		echo "ok   power failure: -s lets go"
+	else
+		echo "FAIL power failure: -s lets go"
+		fail=1
+	fi
+	hasnt "power failure: the lid lock of -l stays" "released sleep:handle-lid-switch"
+	kill -TERM "$cpid" 2>/dev/null
+	wait "$cpid" 2>/dev/null
+	rm -rf "$P"/*
+
+	# on an empty battery -l lets go, so that the system can save itself
+	: > "$LOG"
+	dev AC type=Mains online=0
+	dev BAT0 type=Battery status=Discharging capacity=40
+	# shellcheck disable=SC2016
+	$UNSHARE sh -c 'mount --bind "$1" /sys/class/power_supply && shift && exec "$@"' sh "$P" "$C" -l 2> "$T/err" &
+	cpid=$!
+	pids="$pids $cpid"
+	has "-l at 40 %: lock" "^login1 Inhibit what=sleep:handle-lid-switch "
+	dev BAT0 capacity=5
+	if waitlog "^login1 released sleep:handle-lid-switch\$" 1 70; then
+		echo "ok   -l at 5 %: lets go"
+	else
+		echo "FAIL -l at 5 %: lets go"
+		fail=1
+	fi
+	sleep 6		# the next look at the battery: said once, not again
+	check "-l at 5 %: says so, once" 1 "$(grep -c 'Akku fast leer' "$T/err")"
+	dev AC online=1
+	dev BAT0 status=Charging
+	if waitlog "^login1 Inhibit what=sleep:handle-lid-switch " 2 70; then
+		echo "ok   -l charging again: takes the lock again"
+	else
+		echo "FAIL -l charging again: takes the lock again"
+		fail=1
+	fi
+	sleep 0.3
+	check "-l charging again: says so" 1 "$(grep -c 'Sperre wieder angelegt' "$T/err")"
+	kill -TERM "$cpid" 2>/dev/null
+	wait "$cpid" 2>/dev/null
+	rm -rf "$P"/*
+
+	lid() {	# description, expected number of lid locks at the start; the devices are in $P
+		: > "$LOG"
+		# shellcheck disable=SC2016
+		$UNSHARE sh -c 'mount --bind "$1" /sys/class/power_supply && shift && exec "$@"' sh "$P" "$C" -l -t 1 2> "$T/err"
+		rc=$?
+		waitlog "^login1 released sleep:handle-lid-switch\$" "$2" 20
+		check "-l, $1" "0 $2" "$rc $(lines '^login1 Inhibit what=sleep:handle-lid-switch ')"
+		rm -rf "$P"/*
+	}
+	dev AC type=Mains online=0
+	dev BAT0 type=Battery status=Discharging capacity=3
+	lid "started on an empty battery: no lock, no failure" 0
+	check "-l, started on an empty battery: says why" 1 "$(grep -c 'Akku fast leer' "$T/err")"
+	dev AC type=Mains online=1
+	dev BAT0 type=Battery status=Charging capacity=3
+	lid "empty but on mains: lock" 1
+	dev AC type=Mains online=0
+	dev BAT0 type=Battery status=Discharging capacity=3
+	dev BAT1 type=Battery status=Discharging capacity=60
+	lid "one battery empty, one with charge: lock" 1
+	dev AC type=Mains online=0
+	dev BAT0 type=Battery status=Discharging
+	lid "battery that does not tell its level: lock" 1
+	dev AC type=Mains online=0
+	dev BAT0 type=Battery status=Discharging capacity=50
+	dev hidpp_battery_0 type=Battery scope=Device status=Discharging capacity=1
+	lid "only the mouse is empty: lock" 1
 else
 	echo "skip -s und das Netzteil: unshare mit Mount-Namespace nicht moeglich"
 fi

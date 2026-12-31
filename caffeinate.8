@@ -70,7 +70,7 @@ eine ungueltige Option. Siehe
 .TP
 .B \-s
 Verhindert System-Sleep, auch einen ausdruecklich angeforderten (er laesst
-sich dann nur mit Admin-Passwort erzwingen). Gilt nur am Netzteil; der
+sich dann nur als Administrator erzwingen). Gilt nur am Netzteil; der
 Netzstatus wird alle 5 Sekunden geprueft. Das Zuklappen des Deckels wirkt in
 der Standardeinstellung von logind trotzdem, dafuer gibt es
 .BR \-l .
@@ -83,10 +83,15 @@ nicht.
 .TP
 .B \-l
 Der Deckel darf zugeklappt werden: Der Rechner arbeitet weiter, am Netzteil
-wie im Akkubetrieb. Unter Linux wird auch ein ausdruecklich angeforderter
-Ruhezustand abgelehnt oder verlangt das Admin-Passwort, solange die Sperre
-gilt; unter Windows bleibt er moeglich, siehe
+wie im Akkubetrieb, auch wenn der Strom erst bei geschlossenem Deckel
+ausfaellt. Unter Linux wird auch ein ausdruecklich angeforderter Ruhezustand
+abgelehnt, solange die Sperre gilt (systemd vor 257 fragt stattdessen nach dem
+Admin-Passwort); unter Windows bleibt er moeglich, siehe
 .BR WINDOWS .
+Unter Linux gibt
+.B caffeinate
+die Sperre frei, solange der Akku auf 5 % oder darunter steht, damit sich das
+System sichern kann; mit Netzteil oder mehr Ladung nimmt es sie wieder.
 Endet die Sperre bei geschlossenem Deckel, wird der Ruhezustand nicht
 nachgeholt. Ein zugeklapptes Notebook unter Last wird in einer Tasche heiss.
 Diese Option gibt es bei Apple nicht.

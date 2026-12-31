@@ -177,7 +177,8 @@ static bool at_terminal(void)
 #endif
 
 #define POWER_DIR       "/sys/class/power_supply"
-#define AC_POLL_MS      5000	/* -s: interval of the power supply check */
+#define AC_POLL_MS      5000	/* -s and -l: interval of the power supply check */
+#define EMPTY_PERCENT   5	/* -l lets go of its lock at this battery level and below */
 #define PID_POLL_MS     1000	/* -w without pidfd (kernel < 5.3): interval of the pid check */
 #define CALL_TIMEOUT_MS 5000	/* longest wait for a D-Bus reply or for the X server */
 #define SETTLE_MS       500	/* a service was just (re)started: wait until it accepts calls */
@@ -1797,12 +1798,23 @@ static bool usb_is_source(const char *dev)
 	return source && !sink;
 }
 
+/* A battery that powers this machine: not a mouse's or keyboard's, not an empty bay */
+static bool system_battery(const char *dev)
+{
+	char buf[32];
+
+	if (!read_sysfs(dev, "type", buf, sizeof buf) || strcmp(buf, "Battery") != 0)
+		return false;
+	if (read_sysfs(dev, "scope", buf, sizeof buf) && !strcmp(buf, "Device"))
+		return false;
+	return !(read_sysfs(dev, "present", buf, sizeof buf) && !strcmp(buf, "0"));
+}
+
 /*
  * The rules of systemd's on_ac_power(): on mains as soon as one power source
  * reports online; otherwise off mains only if a battery is discharging. A
  * machine without battery (desktop) therefore counts as "on mains" even when a
- * USB-C port reports offline as a power source. Batteries of peripherals
- * (mouse, keyboard) and empty battery bays do not count.
+ * USB-C port reports offline as a power source.
  */
 static bool on_ac_power(void)
 {
@@ -1817,9 +1829,7 @@ static bool on_ac_power(void)
 		if (e->d_name[0] == '.' || !read_sysfs(e->d_name, "type", buf, sizeof buf))
 			continue;
 		if (!strcmp(buf, "Battery")) {
-			if (read_sysfs(e->d_name, "scope", buf, sizeof buf) && !strcmp(buf, "Device"))
-				continue;
-			if (read_sysfs(e->d_name, "present", buf, sizeof buf) && !strcmp(buf, "0"))
+			if (!system_battery(e->d_name))
 				continue;
 			/* no readable status: like systemd, assume "discharging" to be safe */
 			if (!read_sysfs(e->d_name, "status", buf, sizeof buf) || !strcmp(buf, "Discharging"))
@@ -1831,6 +1841,63 @@ static bool on_ac_power(void)
 	}
 	closedir(d);
 	return online || !discharging;
+}
+
+/*
+ * On battery, and none has more than EMPTY_PERCENT left? A battery that does
+ * not tell its level counts as charged.
+ */
+static bool battery_empty(void)
+{
+	bool empty = false;
+	struct dirent *e;
+	char buf[32];
+	DIR *d;
+
+	if (on_ac_power() || !(d = opendir(POWER_DIR)))
+		return false;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.' || !system_battery(e->d_name))
+			continue;
+		empty = read_sysfs(e->d_name, "capacity", buf, sizeof buf) &&
+		        strtoul(buf, NULL, 10) <= EMPTY_PERCENT;
+		if (!empty)
+			break;	/* there is charge left */
+	}
+	closedir(d);
+	return empty;
+}
+
+/*
+ * -l: let go of the lock while the battery is as good as empty, and take it
+ * again when there is charge. Apple's assertions give way to an empty battery
+ * as well. Here it matters: systemd 257 and later hold even root to a "sleep"
+ * lock, and UPower before 1.91.2 does not ask to skip it - the hibernation
+ * meant to save the work would be refused and the battery run flat. Called
+ * every AC_POLL_MS; false if the lock could not be taken.
+ */
+static bool update_lid_assertion(void)
+{
+	static bool let_go;
+	struct assertion *a = &as[A_LID];
+
+	if (battery_empty()) {
+		if (a->fd >= 0)
+			close(a->fd);
+		a->fd = -1;
+		if (!let_go)
+			fprintf(stderr, NAME ": Akku fast leer: -l gibt die Sperre frei, "
+			        "damit das System sich sichern kann\n");
+		let_go = true;
+		return true;
+	}
+	if (a->fd < 0)
+		a->fd = logind_inhibit("sleep:handle-lid-switch");
+	if (a->fd >= 0 && let_go) {
+		fprintf(stderr, NAME ": -l: Sperre wieder angelegt\n");
+		let_go = false;
+	}
+	return a->fd >= 0;
 }
 
 /*
@@ -1927,8 +1994,7 @@ static bool create_one(int type, bool first)
 		/* A desktop that handles the lid itself (KDE) then asks logind to
 		 * suspend: "sleep" refuses that. Without such a desktop logind acts on
 		 * the lid switch and ignores "sleep" locks: "handle-lid-switch". */
-		a->fd = logind_inhibit("sleep:handle-lid-switch");
-		return a->fd >= 0;
+		return update_lid_assertion();
 	case A_DISK:
 		/* no counterpart on Linux: accepted, nothing to do */
 		return true;
@@ -2219,6 +2285,12 @@ static bool may_ask(void)
 	return foreground;
 }
 
+static void close_fd(int fd)
+{
+	if (fd >= 0)
+		close(fd);
+}
+
 /*
  * Would a lock be refused? Every lock is taken quietly and given back at once,
  * before anything has started.
@@ -2227,11 +2299,12 @@ static bool would_be_refused(const struct options *o)
 {
 	lock_denied = false;
 	snprintf(details, sizeof details, "caffeinate asserting");
-	/* -s on battery takes its lock only later, on mains */
-	if (create_assertions(o->want, o->timeout, false) && o->want[A_SYSTEM] && as[A_SYSTEM].fd < 0) {
-		int fd = logind_inhibit("sleep");
-		if (fd >= 0)
-			close(fd);
+	/* -s on battery and -l on an empty one take their locks only later */
+	if (create_assertions(o->want, o->timeout, false)) {
+		if (o->want[A_SYSTEM] && as[A_SYSTEM].fd < 0)
+			close_fd(logind_inhibit("sleep"));
+		if (o->want[A_LID] && as[A_LID].fd < 0)
+			close_fd(logind_inhibit("sleep:handle-lid-switch"));
 	}
 	release_all();
 	/* the real run connects again */
@@ -2576,12 +2649,17 @@ int main(int argc, char **argv)
 			if (next == FOREVER || as[i].expires < next)
 				next = as[i].expires;
 		}
-		if (as[A_SYSTEM].active) {
-			static bool reported;	/* once; tried again every AC_POLL_MS */
-			bool ok = update_system_assertion();
-			if (!ok && !reported)
-				fprintf(stderr, NAME ": %s: %s\n", type_name[A_SYSTEM], reason);
-			reported = !ok;
+		/* -s follows the mains, -l the battery */
+		for (int i = 0; i < 2; i++) {
+			static bool reported[2];	/* once; tried again every AC_POLL_MS */
+			int type = i ? A_LID : A_SYSTEM;
+
+			if (!as[type].active)
+				continue;
+			bool ok = i ? update_lid_assertion() : update_system_assertion();
+			if (!ok && !reported[i])
+				fprintf(stderr, NAME ": %s: %s\n", type_name[type], reason);
+			reported[i] = !ok;
 			if (next == FOREVER || now + AC_POLL_MS < next)
 				next = now + AC_POLL_MS;
 		}

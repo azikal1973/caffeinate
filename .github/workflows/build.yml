@@ -55,6 +55,19 @@ jobs:
           docker run --rm --privileged -v "$PWD:/src" -w /src ${{ matrix.image }} sh -c \
             '${{ matrix.setup }} && make CC=${{ matrix.cc || 'cc' }} && make test'
 
+  # The containers above run as root, and root is never asked for a password.
+  # This job runs the same tests as the runner's own user. What it cannot do
+  # there (user namespaces are restricted on Ubuntu) the containers cover.
+  user:
+    name: Als normaler Nutzer (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bauen und testen
+        run: |
+          sudo apt-get update && sudo apt-get install -y dbus python3-gi xvfb
+          make && make test
+
   # Static binary (musl) that runs on every distribution without installation.
   # All tests run here with exactly this binary; on aarch64 they run only here.
   static:
@@ -135,7 +148,7 @@ jobs:
   # On a tag v*, attach the binaries to a release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, static, windows-test]
+    needs: [build, user, static, windows-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

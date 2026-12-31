@@ -47,10 +47,10 @@ siehe [Windows](#windows).
 | `caffeinate` / `-i` | gesperrt | nein | nein | Netz und Akku |
 | `-d` | gesperrt | ja | nein | Netz und Akku |
 | `-s` | gesperrt, auch der verlangte | nein | nicht sicher | nur Netz |
-| `-l` | gesperrt, auch der verlangte | nein | gesperrt | Netz und Akku |
+| `-l` | gesperrt, auch der verlangte | nein | gesperrt | Netz und Akku (bis 5 %) |
 | `-di` | gesperrt | ja | nein | Netz und Akku |
-| `-il` | gesperrt, auch der verlangte | nein | gesperrt | Netz und Akku |
-| `-dil` | gesperrt, auch der verlangte | ja | gesperrt | Netz und Akku |
+| `-il` | gesperrt, auch der verlangte | nein | gesperrt | Netz und Akku (bis 5 %) |
+| `-dil` | gesperrt, auch der verlangte | ja | gesperrt | Netz und Akku (bis 5 %) |
 
 Nie gesperrt werden Herunterfahren, Neustart, Abmelden und das Sperren des Bildschirms von Hand.
 Für zugeklapptes Arbeiten ist `-il` richtig, `-d` kostet dort nur Strom.
@@ -60,16 +60,40 @@ Für zugeklapptes Arbeiten ist `-il` richtig, `-d` kostet dort nur Strom.
 Dieser Abschnitt beschreibt Linux, für Windows siehe [Zuklappen unter Windows](#zuklappen-unter-windows--l).
 
 `-l` gibt es bei Apple nicht. Solange caffeinate läuft, geht der Rechner beim Zuklappen nicht in den
-Ruhezustand, **am Netzteil wie im Akkubetrieb**. Dabei gilt:
+Ruhezustand, **am Netzteil wie im Akkubetrieb** (dort bis 5 % Ladung, siehe unten). Dabei gilt:
 
-- Auch der Standby aus dem Menü wird abgelehnt oder verlangt das Admin-Passwort, bis caffeinate endet.
+- Auch der Standby aus dem Menü wird abgelehnt, bis caffeinate endet.
 - KDE fordert beim Zuklappen weiterhin den Standby an, wenn die Energieeinstellungen ihn vorsehen.
-  logind lehnt ab, der Rechner läuft weiter. Beim Aufklappen kann aber eine Passwortabfrage für den
-  Standby auf dem Bildschirm stehen: einfach abbrechen.
+  logind lehnt ab, der Rechner läuft weiter. (Mit systemd vor Version 257 kann stattdessen eine
+  Passwortabfrage für den Standby erscheinen, sichtbar beim Aufklappen: abbrechen.)
 - Ein zugeklapptes Notebook unter Last gehört nicht in die Tasche: Es wird heiß.
 - Im Akkubetrieb entlädt sich der Akku weiter.
 - Endet caffeinate bei geschlossenem Deckel, holt der Rechner den Ruhezustand nicht von selbst nach.
   Es gilt dann die Leerlauf-Einstellung des Desktops.
+
+#### Stromausfall und leerer Akku
+
+Fällt der Strom aus, läuft ein Notebook am Akku weiter, und es gilt das Akkuprofil des Desktops.
+**KDE führt beim Wechsel auf Akku die Deckel-Aktion erneut aus, auch wenn der Deckel schon zu ist.**
+Sieht das Akkuprofil dabei Standby vor (Voreinstellung), geht ein Notebook ohne Sperre sofort schlafen.
+Dasselbe passiert beim Wechsel ins Profil „Akku schwach“ und wenn mit dem Strom ein externer Monitor
+ausgeht.
+
+| Läuft beim Stromausfall | Zugeklapptes Notebook |
+|---|---|
+| `-l` | arbeitet weiter |
+| nichts, `-i`, `-d` | Standby |
+| `-s` | nicht verlässlich: `-s` gilt nur am Netz und gibt seine Sperre binnen 5 Sekunden auf |
+
+**Ist der Akku fast leer (5 % und weniger), gibt `-l` die Sperre frei** und sagt das auf stderr. So kann
+sich das System sichern: KDE legt es in den Ruhezustand oder Standby, UPower schaltet es bei 2 % aus oder
+legt es in den Ruhezustand auf Platte. Mit Netzteil oder mehr Ladung nimmt caffeinate die Sperre wieder.
+Das ist nötig: systemd weist seit Version 257 auch root ab, solange eine solche Sperre gilt. UPower vor
+1.91.2 (etwa Debian 13) könnte den Rechner dann nicht in den Ruhezustand auf Platte legen, und der Akku
+liefe leer.
+
+Auf einem Rechner ohne Desktop und ohne UPower fährt bei leerem Akku nichts von selbst herunter, mit
+oder ohne caffeinate.
 
 ## Installieren
 
@@ -150,7 +174,7 @@ polkit lehnt elogind jeden außer root ab, caffeinate meldet dann
 | `-i` | PreventUserIdleSystemSleep (Standard) | `org.freedesktop.PowerManagement.Inhibit` (KDE, XFCE), sonst `org.gnome.SessionManager` (Flag suspend) |
 | `-d` | PreventUserIdleDisplaySleep | `org.freedesktop.ScreenSaver.Inhibit`, auf XFCE xfce4-power-manager, sonst `org.gnome.SessionManager` (Flag idle) |
 | `-s` | PreventSystemSleep (nur am Netzteil) | logind-Inhibitor `sleep`, nur am Netz |
-| `-l` | (nicht bei Apple) | logind-Inhibitor `sleep:handle-lid-switch`, am Netz und im Akkubetrieb |
+| `-l` | (nicht bei Apple) | logind-Inhibitor `sleep:handle-lid-switch`, am Netz und im Akkubetrieb bis 5 % |
 | `-u` | UserIsActive (Standard-Timeout 5 s) | `ScreenSaver.SimulateUserActivity` + wie `-d` |
 | `-m` | PreventDiskIdle | kein Gegenstück, ohne Wirkung |
 
@@ -611,6 +635,8 @@ stellt darin, solange caffeinate läuft, zwei Dinge um, am Netz und im Akkubetri
 - Wechselt das Energieschema, zieht caffeinate innerhalb von 5 Sekunden nach und setzt das alte zurück.
 - Laufen mehrere `caffeinate -l`, verwaltet nur eines die Einstellungen, ein anderes übernimmt.
 - Ein zugeklapptes Notebook unter Last gehört nicht in die Tasche: Es wird heiß, und der Akku entlädt sich.
+- Fällt der Strom aus, gelten die Akku-Werte, die `-l` ebenfalls umgestellt hat: Das Notebook läuft
+  weiter. Die Aktion bei kritischem Akkustand ändert `-l` nicht, Windows sichert sich also selbst.
 - Endet caffeinate bei geschlossenem Deckel, holt Windows den Standby beim Zuklappen nicht nach.
   Es gilt dann wieder die Leerlaufzeit.
 
