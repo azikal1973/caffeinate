@@ -31,7 +31,8 @@ check "--help: same text as -h" "$out" "$long"
 long=$("$C" -d --help 2>&1); rc=$?
 check "--help after an option: exit 0" 0 "$rc"
 check "--help after an option: same text" "$out" "$long"
-check "--help of the command stays the command's" "--help" "$("$C" -i printf '%s\n' --help 2>/dev/null)"
+# through the shell's own printf: echo and printf of some coreutils take --help
+check "--help of the command stays the command's" "--help" "$("$C" -i sh -c 'printf "%s\n" "$1"' sh --help 2>/dev/null)"
 check "an error prints the usage line only" 2 "$("$C" -x 2>&1 | wc -l | tr -d ' ')"
 
 out=$("$C" -x 2>&1); rc=$?

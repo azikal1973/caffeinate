@@ -419,13 +419,16 @@ check "Hilfsprozess mit Zeit: Exit 0" 0 "$rc"
 check "Hilfsprozess mit Zeit: alles zurueck" "$before" "$(snapshot)"
 wait $user
 
-# active hours changed during the run: the whole group stays as the user left it
+# active hours changed during the run: the whole group stays as the user left it.
+# Their value must not be the one -r writes itself (the hour before now), or
+# there would be no change to see
+theirs=$(( ($(date +%H | sed 's/^0//') + 5) % 24 ))
 "$C" -r -t 5 2>/dev/null &
 sleep 1
-reg add "$POL" /v ActiveHoursStart /t REG_DWORD /d 8 /f >/dev/null
+reg add "$POL" /v ActiveHoursStart /t REG_DWORD /d "$theirs" /f >/dev/null
 wait
 now=$(snapshot)
-check "-r: geaenderte Nutzungszeit bleibt" 0x8 "$(pick "$now" ActiveHoursStart)"
+check "-r: geaenderte Nutzungszeit bleibt" "0x$(printf %x "$theirs")" "$(pick "$now" ActiveHoursStart)"
 check "-r: mit ihrer Gruppe" 0x1 "$(pick "$now" SetActiveHours)"
 check "-r: Sicherung trotzdem geloescht" 0 "$(has_store)"
 put_back
