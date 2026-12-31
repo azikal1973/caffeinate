@@ -30,7 +30,8 @@
  *   -r  PreventUpdateRestart         -> pauses Windows Update and keeps its
  *                                       active hours around the current time,
  *                                       so that it neither installs updates
- *                                       nor restarts; needs an elevated prompt
+ *                                       nor restarts; needs administrator
+ *                                       rights and asks for them (UAC)
  *
  * DESIGN
  *
@@ -82,6 +83,7 @@
  *   Helpers              time, messages, error texts
  *   Power requests       create_one() and friends for -i -d -s -l -u
  *   Leases               -r and -l: settings, record, mutex, guard
+ *   Asking for administrator rights   the elevated helper of -r
  *   Command              command line tail, program lookup, start
  *   main                 options, console events, event loop
  *
@@ -93,8 +95,10 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
 #include <powrprof.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
@@ -134,6 +138,7 @@ struct assertion {
 static struct assertion as[A_COUNT];	/* indexed by A_* */
 static char details[160];		/* the "why" text powercfg /requests shows, UTF-8 */
 static char reason[256];		/* why the last step failed, set by fail() */
+static HANDLE stop_event;		/* set by ctrl_handler(): end caffeinate */
 
 /* ---------------------------------------------------------------- Helpers */
 
@@ -1101,16 +1106,23 @@ static void lease_owned(struct lease *l)
 	DBG("%s: wird von diesem caffeinate gehalten", l->kind->name);
 }
 
+/* Put the security descriptor sddl into sa, to be freed with LocalFree(); false with reason set */
+static bool security_from(const wchar_t *sddl, SECURITY_ATTRIBUTES *sa)
+{
+	if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1,
+	                                                         &sa->lpSecurityDescriptor, NULL))
+		return true;
+	fail("Sicherheitsbeschreibung: %s", win_error(GetLastError()));
+	return false;
+}
+
 /* Open or create the mutex of a lease; NULL with reason set */
 static HANDLE lease_mutex(const struct lease_kind *k)
 {
 	SECURITY_ATTRIBUTES sa = { .nLength = sizeof sa };
 
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(k->mutex_sd, SDDL_REVISION_1,
-	                                                          &sa.lpSecurityDescriptor, NULL)) {
-		fail("Sicherheitsbeschreibung: %s", win_error(GetLastError()));
+	if (!security_from(k->mutex_sd, &sa))
 		return NULL;
-	}
 	HANDLE m = CreateMutexW(&sa, FALSE, k->mutex);
 	DWORD err = GetLastError();
 	LocalFree(sa.lpSecurityDescriptor);
@@ -1312,6 +1324,153 @@ static void watch_session_end(void)
 		DBG("Fenster für das Sitzungsende: %s", win_error(GetLastError()));
 }
 
+/* ---------------------------------------------------------------- Asking for administrator rights */
+
+/*
+ * -r without administrator rights, started by someone at a console: Windows
+ * asks for consent (UAC), then a second, elevated caffeinate holds the lease
+ * of -r and nothing else. The other assertions and the command stay in this
+ * process, with the rights of the user.
+ *
+ * The helper watches this process like -w does. It gives the settings back when
+ * this process ends, even when that is killed. It has no window of its own and
+ * writes its messages to our console.
+ */
+
+#define HELPER_ARG      "--update-helper"	/* pid of the caffeinate it works for, -t */
+
+static bool is_helper;		/* this process is the helper */
+static HANDLE update_helper;	/* the helper working for this process */
+
+/* The event by which the helper of caffeinate pid says that the lease is taken */
+static void ready_name(wchar_t *out, size_t max, DWORD pid)
+{
+	_snwprintf(out, max, L"Local\\caffeinate-update-helper-%lu", (unsigned long)pid);
+	out[max - 1] = L'\0';
+}
+
+/*
+ * Is there someone to ask? A console on a desktop that is visible; not in
+ * scripts with redirected messages, not in a service or over SSH, where
+ * nobody would see the question.
+ */
+static bool can_ask(void)
+{
+	USEROBJECTFLAGS f;
+
+	return at_terminal() &&
+	       GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &f, sizeof f, NULL) &&
+	       (f.dwFlags & WSF_VISIBLE);
+}
+
+/* Start the helper: Windows asks the user. NULL with reason set if there is none. */
+static HANDLE helper_start(long timeout)
+{
+	static wchar_t exe[CMDLINE_MAX];
+	wchar_t home[MAX_PATH], args[64];
+	SHELLEXECUTEINFOW x = {
+		.cbSize = sizeof x,
+		.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+		.lpVerb = L"runas",
+		.lpFile = exe,
+		.lpParameters = args,
+		.lpDirectory = home,
+		.nShow = SW_HIDE,
+	};
+	DWORD n = GetModuleFileNameW(NULL, exe, CMDLINE_MAX);
+	UINT h = GetSystemDirectoryW(home, MAX_PATH);
+
+	if (n == 0 || n >= CMDLINE_MAX || h == 0 || h >= MAX_PATH) {
+		fail("Pfad von caffeinate zu lang");
+		return NULL;
+	}
+	_snwprintf(args, sizeof args / sizeof *args, TEXT(HELPER_ARG) L" %lu %ld",
+	           (unsigned long)GetCurrentProcessId(), timeout);
+	say("-r braucht Administratorrechte, Windows fragt jetzt danach");
+	HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	BOOL ok = ShellExecuteExW(&x);
+	DWORD e = GetLastError();
+	if (SUCCEEDED(com))
+		CoUninitialize();
+	if (ok && x.hProcess)
+		return x.hProcess;
+	if (e == ERROR_CANCELLED)
+		fail("Windows Update wird nicht aufgehalten: keine Administratorrechte erteilt");
+	else
+		fail("Start mit Administratorrechten: %s", win_error(e));
+	return NULL;
+}
+
+/* Hold the lease of -r through an elevated helper; false with reason set */
+static bool ask_admin(long timeout)
+{
+	SECURITY_ATTRIBUTES sa = { .nLength = sizeof sa };
+	wchar_t name[64];
+
+	/* an administrator with an account of its own must be able to set it */
+	if (!security_from(L"D:(A;;GA;;;OW)(A;;GA;;;SY)(A;;0x100002;;;BA)", &sa))
+		return false;
+	ready_name(name, sizeof name / sizeof *name, GetCurrentProcessId());
+	HANDLE ready = CreateEventW(&sa, TRUE, FALSE, name);
+	DWORD err = GetLastError();
+	LocalFree(sa.lpSecurityDescriptor);
+	if (!ready) {
+		fail("CreateEvent: %s", win_error(err));
+		return false;
+	}
+	update_helper = helper_start(timeout);
+	bool ok = update_helper != NULL;
+	if (ok) {
+		HANDLE h[] = { stop_event, ready, update_helper };
+		/* Ctrl+C: the event loop ends at once, and the helper with it */
+		if (WaitForMultipleObjects(3, h, FALSE, INFINITE) == WAIT_OBJECT_0 + 2) {
+			fail("der Hilfsprozess mit Administratorrechten hat die Sperre nicht angelegt");
+			CloseHandle(update_helper);
+			update_helper = NULL;
+			ok = false;
+		}
+	}
+	CloseHandle(ready);
+	return ok;
+}
+
+/* The helper ended before us: in order after -t, otherwise its lease is lost */
+static void helper_ended(void)
+{
+	DWORD code;
+
+	if (!GetExitCodeProcess(update_helper, &code) || code != EXIT_SUCCESS)
+		say("%s: Sperre verloren: der Hilfsprozess mit Administratorrechten wurde beendet", UPDATE_NAME);
+	CloseHandle(update_helper);
+	update_helper = NULL;
+}
+
+/* In the helper: leave the hidden console it was started with for the one of caffeinate pid */
+static void helper_console(DWORD pid)
+{
+	FreeConsole();
+	if (!AttachConsole(pid))
+		return;		/* then its messages are lost, nothing else */
+	HANDLE c = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+	                       NULL, OPEN_EXISTING, 0, NULL);
+	if (c != INVALID_HANDLE_VALUE)
+		SetStdHandle(STD_ERROR_HANDLE, c);
+}
+
+/* In the helper: the lease is taken, tell caffeinate pid. False if that is not possible. */
+static bool helper_ready(DWORD pid)
+{
+	wchar_t name[64];
+
+	ready_name(name, sizeof name / sizeof *name, pid);
+	HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+	if (!ready)
+		return GetLastError() == ERROR_FILE_NOT_FOUND;	/* nobody is waiting for it */
+	SetEvent(ready);
+	CloseHandle(ready);
+	return true;
+}
+
 /* ---------------------------------------------------------------- Acquire and release */
 
 /* Release everything */
@@ -1323,14 +1482,20 @@ static void release_all(void)
 		lease_end(&lease[i]);
 }
 
+/* The message for a lease that could not be taken */
+static void lease_failed(const struct lease *l)
+{
+	if (*reason && !debug)
+		say("%s", reason);
+	fprintf(stderr, "Failed to create %s assertion\n", l->kind->name);
+}
+
 /* Start a lease for create_assertions(), with its message if that fails */
 static bool create_lease(struct lease *l, long timeout)
 {
 	if (lease_create(l, expiry_after(timeout)))
 		return true;
-	if (*reason && !debug)
-		say("%s", reason);
-	fprintf(stderr, "Failed to create %s assertion\n", l->kind->name);
+	lease_failed(l);
 	return false;
 }
 
@@ -1365,7 +1530,15 @@ static bool create_assertions(const struct options *o)
 			return false;
 		lid_guard_start();
 	}
-	return !o->update || create_lease(&lease[K_UPDATE], o->timeout);
+	if (!o->update)
+		return true;
+	if (!is_helper && !admin_rights() && can_ask()) {
+		if (ask_admin(o->timeout))
+			return true;
+		lease_failed(&lease[K_UPDATE]);
+		return false;
+	}
+	return create_lease(&lease[K_UPDATE], o->timeout);
 }
 
 /* ---------------------------------------------------------------- Command */
@@ -1706,7 +1879,6 @@ static bool pid_alive(DWORD pid)
 
 /* ---------------------------------------------------------------- main */
 
-static HANDLE stop_event;	/* set by ctrl_handler(): end caffeinate */
 static bool ignore_ctrl_c;	/* with a command: Ctrl+C and Ctrl+Break are meant for it */
 
 /*
@@ -1735,8 +1907,9 @@ static bool child_on_console(void)
  */
 static BOOL WINAPI ctrl_handler(DWORD type)
 {
-	if ((type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) && ignore_ctrl_c && child_on_console())
-		return TRUE;
+	if ((type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) &&
+	    (is_helper || (ignore_ctrl_c && child_on_console())))
+		return TRUE;	/* the helper ends with the caffeinate it works for */
 	SetEvent(stop_event);
 	if (type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT || type == CTRL_SHUTDOWN_EVENT)
 		Sleep(INFINITE);
@@ -1852,10 +2025,19 @@ int main(void)
 	debug = env && *env && strcmp(env, "0") != 0;
 	if (argc == 3 && !strcmp(argv[1], GUARD_ARG))
 		return lid_guard((DWORD)strtoul(argv[2], NULL, 10));
-	int status = parse_options(argc, argv, &opt);
-	if (status >= 0)
-		return status;
-	lid_recover();
+	int status = EXIT_SUCCESS;
+	if (argc == 4 && !strcmp(argv[1], HELPER_ARG)) {
+		is_helper = opt.update = true;
+		opt.waitforpid = strtol(argv[2], NULL, 10);
+		opt.timeout = strtol(argv[3], NULL, 10);
+		opt.cmd = argc;
+		helper_console((DWORD)opt.waitforpid);
+	} else {
+		status = parse_options(argc, argv, &opt);
+		if (status >= 0)
+			return status;
+		lid_recover();
+	}
 
 	bool have_cmd = argc - opt.cmd > 0;
 	HANDLE proc = NULL;		/* the process whose end is awaited */
@@ -1903,6 +2085,10 @@ int main(void)
 		if (!have_cmd)
 			return EXIT_FAILURE;
 	}
+	if (is_helper && !helper_ready((DWORD)opt.waitforpid)) {
+		release_all();
+		return EXIT_FAILURE;
+	}
 	greet(argc);
 
 	int exit_code = EXIT_SUCCESS;
@@ -1920,12 +2106,14 @@ int main(void)
 			next = earlier(next, now_ms() + PID_POLL_MS);
 		}
 
-		/* wait set: stop event, the process if there is one, the mutex of each
-		 * lease while another caffeinate owns it */
-		HANDLE h[2 + K_COUNT] = { stop_event };
-		DWORD n = 1, i_proc = 0, i_mutex[K_COUNT] = { 0 };
+		/* wait set: stop event, the process if there is one, the helper of -r,
+		 * the mutex of each lease while another caffeinate owns it */
+		HANDLE h[3 + K_COUNT] = { stop_event };
+		DWORD n = 1, i_proc = 0, i_helper = 0, i_mutex[K_COUNT] = { 0 };
 		if (proc)
 			h[i_proc = n++] = proc;
+		if (update_helper)
+			h[i_helper = n++] = update_helper;
 		for (int i = 0; i < K_COUNT; i++)
 			if (lease[i].want && !lease[i].owner)
 				h[i_mutex[i] = n++] = lease[i].mutex;
@@ -1941,6 +2129,8 @@ int main(void)
 		}
 		if (r > 0 && (DWORD)r == i_proc)
 			break;
+		if (r > 0 && (DWORD)r == i_helper)
+			helper_ended();
 		for (int i = 0; i < K_COUNT; i++)
 			if (r > 0 && (DWORD)r == i_mutex[i])
 				lease_owned(&lease[i]);

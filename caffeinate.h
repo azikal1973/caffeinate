@@ -76,7 +76,7 @@ static const char help_text[] =
 	"  -d   Abschalten des Bildschirms, dazu wie -i\n"
 	"  -s   Standby bei Leerlauf, nur am Netzteil\n"
 	"  -l   Standby bei Leerlauf und beim Zuklappen; am Netz und im Akkubetrieb\n"
-	"  -r   Neustart durch Windows Update (Terminal als Administrator)\n"
+	"  -r   Neustart durch Windows Update; fragt nach Administratorrechten\n"
 #else
 	"  -d   Abdunkeln, Abschalten und Sperren des Bildschirms, dazu wie -i\n"
 	"  -s   jeden Ruhezustand, auch den verlangten; nur am Netzteil\n"

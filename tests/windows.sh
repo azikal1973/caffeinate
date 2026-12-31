@@ -260,6 +260,8 @@ if ! net session >/dev/null 2>&1; then
 	out=$("$C" -r -t 1 2>&1 | crlf | head -n 1)
 	check "-r ohne Admin: Meldung" "caffeinate: Windows Update lässt sich nur mit Administratorrechten aufhalten (Terminal als Administrator starten)" "$out"
 	"$C" -r -t 1 2>/dev/null; check "-r ohne Admin: Exit 1" 1 "$?"
+	"$C" -r cmd /c "exit 4" 2>/dev/null; check "-r ohne Admin: command laeuft trotzdem" 4 "$?"
+	"$C" --update-helper 4 0 2>/dev/null; check "Hilfsprozess ohne Admin: Exit 1, keine zweite Frage" 1 "$?"
 	echo "skip Power Requests und -r: brauchen ein Terminal mit Administratorrechten"
 	exit $fail
 fi
@@ -394,6 +396,28 @@ check "-r Uebernahme nach kill: der zweite hat erneuert" 1 \
 	"$([ -n "$second_start" ] && [ "$second_start" != "$first_start" ] && echo 1)"
 wait $second
 check "-r Uebernahme nach kill: danach alles zurueck" "$before" "$(snapshot)"
+
+# the elevated helper behind the UAC question: it works for another caffeinate,
+# gives back when that one is killed, and after its own -t
+"$C" -i -t 30 2>/dev/null &
+user=$!
+sleep 1
+"$C" --update-helper "$(cat /proc/$user/winpid)" 0 2>/dev/null &
+helper=$!
+sleep 1
+now=$(snapshot)
+check "Hilfsprozess: Nutzungszeit gesetzt" 0x1 "$(pick "$now" SetActiveHours)"
+taskkill /F /PID "$(cat /proc/$user/winpid)" >/dev/null 2>&1
+wait $helper
+check "Hilfsprozess: endet mit dem anderen caffeinate, alles zurueck" "$before" "$(snapshot)"
+check "Hilfsprozess: Sicherung geloescht" 0 "$(has_store)"
+"$C" -i -t 6 2>/dev/null &
+user=$!
+sleep 1
+"$C" --update-helper "$(cat /proc/$user/winpid)" 1 2>/dev/null; rc=$?
+check "Hilfsprozess mit Zeit: Exit 0" 0 "$rc"
+check "Hilfsprozess mit Zeit: alles zurueck" "$before" "$(snapshot)"
+wait $user
 
 # active hours changed during the run: the whole group stays as the user left it
 "$C" -r -t 5 2>/dev/null &

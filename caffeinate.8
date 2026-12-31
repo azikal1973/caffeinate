@@ -63,7 +63,7 @@ angenommen und ist ohne Wirkung.
 Nur unter Windows: Windows Update installiert nichts und startet den
 Rechner nicht neu, solange
 .B caffeinate
-laeuft. Braucht Administratorrechte. Unter Linux ist
+laeuft. Braucht Administratorrechte und fragt am Terminal danach. Unter Linux ist
 .B \-r
 eine ungueltige Option. Siehe
 .BR WINDOWS .
@@ -305,6 +305,13 @@ verwaltet nur eines die Einstellungen, die anderen warten und uebernehmen,
 wenn es endet. Auf verwalteten Rechnern (Intune, Gruppenrichtlinie mit
 Fristen) setzt sich die Frist der Organisation durch.
 .PP
+Hat das Terminal keine Administratorrechte, fragt Windows bei
+.B \-r
+danach (Benutzerkontensteuerung). Ein zweites, verborgenes
+.B caffeinate
+haelt dann Windows Update auf, ein command laeuft weiter mit den eigenen
+Rechten. Ohne sichtbares Terminal wird nicht gefragt.
+.PP
 .B \-l
 stellt im aktiven Energieschema das Zuklappen auf \(dqNichts unternehmen\(dq und
 den Standby nach Leerlauf auf \(dqNie\(dq, am Netz und im Akkubetrieb, und haelt
@@ -379,7 +386,7 @@ Wach bleiben, bis Prozess 4712 endet.
 Bei zugeklapptem Notebook weiterbauen, solange make laeuft.
 .TP
 .B caffeinate \-r
-Unter Windows, im Terminal als Administrator: kein Standby und kein
+Unter Windows: kein Standby und kein
 Neustart durch Windows Update, bis Strg+C.
 .SH SIEHE AUCH
 .BR systemd\-inhibit (1),

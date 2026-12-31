@@ -339,15 +339,15 @@ caffeinate [-dilrsu] [-t timeout] [-w Process ID] [command arguments...]
 
 ```powershell
 caffeinate                     # kein Standby, bis Strg+C
-caffeinate -r                  # dazu kein Neustart durch Windows Update (Terminal als Administrator)
+caffeinate -r                  # dazu kein Neustart durch Windows Update (fragt nach Administratorrechten)
 caffeinate -l                  # weiterarbeiten, auch bei zugeklapptem Notebook
 caffeinate -d -t 3600          # eine Stunde lang bleibt auch der Bildschirm an
 caffeinate npm run build       # solange der Befehl läuft; npm.cmd wird über PATHEXT gefunden
 caffeinate -w 4712             # bis Prozess 4712 endet
 ```
 
-Damit Terminals ungestört weiterlaufen, bis man sie selbst beendet, reicht in einem Terminal mit
-Administratorrechten `caffeinate -r`. Der Rechner geht nicht von selbst in den Standby, und
+Damit Terminals ungestört weiterlaufen, bis man sie selbst beendet, reicht `caffeinate -r`; Windows
+fragt dabei nach Administratorrechten. Der Rechner geht nicht von selbst in den Standby, und
 Windows Update startet ihn nicht neu. Strg+C oder das Schließen des Fensters beenden caffeinate,
 danach gilt alles wieder wie vorher.
 
@@ -367,7 +367,8 @@ PowerShell“). Es öffnet sich ein Fenster mit
 PowerShell, in das man Befehle tippt und mit Enter abschickt. Eingefügt wird mit Strg+V oder einem
 Rechtsklick. Fragt das Terminal beim Einfügen mehrerer Zeilen nach, „Trotzdem einfügen“ wählen.
 
-Für `-r` braucht es ein **Terminal (Administrator)**, im selben Menü. Windows fragt „Möchten Sie
+Ein normales Terminal genügt, auch für `-r`: caffeinate lässt Windows dann selbst nach den Rechten
+fragen. Wer lieber gleich ein **Terminal (Administrator)** öffnet, findet es im selben Menü. Windows fragt „Möchten Sie
 zulassen, dass durch diese App Änderungen an Ihrem Gerät vorgenommen werden?“, darauf „Ja“. Der
 Titel des Fensters beginnt dann mit „Administrator:“.
 
@@ -472,8 +473,8 @@ Wach bleiben, bis ein schon laufendes Programm fertig ist: Dessen Nummer (PID) s
 caffeinate -w 4712                         # 4712 durch die angezeigte PID ersetzen
 ```
 
-Soll der Rechner über Nacht arbeiten, ohne dass Windows Update ihn neu startet, im
-**Terminal (Administrator)**:
+Soll der Rechner über Nacht arbeiten, ohne dass Windows Update ihn neu startet (die Frage von Windows
+mit „Ja“ beantworten):
 
 ```powershell
 caffeinate -r
@@ -505,7 +506,8 @@ Ob die Standby-Sperre wirkt, zeigt `powercfg /requests` in einem Terminal (Admin
 | Meldung oder Verhalten | Ursache und Abhilfe |
 |---|---|
 | `Die Benennung "caffeinate" wurde nicht als Name eines Cmdlet, … erkannt.` (in PowerShell 7: `Der Begriff „caffeinate“ wird nicht als Name eines Cmdlets, … erkannt.`) | Das Terminal war schon vor der Installation offen: alle Terminal-Fenster schließen, neu öffnen. Hilft das nicht, mit `Get-ChildItem $env:LOCALAPPDATA\Programs\caffeinate` nachsehen, ob dort genau `caffeinate.exe` liegt. |
-| `caffeinate: Windows Update lässt sich nur mit Administratorrechten aufhalten (Terminal als Administrator starten)` | `-r` braucht ein Terminal (Administrator), siehe Schritt 1. |
+| `caffeinate: Windows Update lässt sich nur mit Administratorrechten aufhalten (Terminal als Administrator starten)` | `-r` braucht Administratorrechte. Am Terminal fragt caffeinate danach; in Skripten, mit umgeleiteter Fehlerausgabe, in Git Bash und über SSH nicht. Dort ein Terminal (Administrator) nehmen, siehe Schritt 1. |
+| `caffeinate: Windows Update wird nicht aufgehalten: keine Administratorrechte erteilt` | Die Frage von Windows wurde mit „Nein“ beantwortet. |
 | `caffeinate: robocopx: Das System kann die angegebene Datei nicht finden` | Den Befehl hinter caffeinate gibt es nicht, meist ein Tippfehler. caffeinate sucht ihn wie PowerShell im `Path`, nicht im aktuellen Ordner. Ein Skript im aktuellen Ordner startet `caffeinate .\name.cmd`, ein PowerShell-Skript `caffeinate powershell -File .\skript.ps1`. |
 | `Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert.` | Smart App Control blockiert caffeinate, siehe Schritt 2. |
 | Der Rechner geht trotzdem in den Standby | Beim Zuklappen des Laptops hilft `-l`. Der Netzschalter und Start › Ein/Aus › Energie sparen wirken immer, siehe [Was caffeinate unter Windows nicht verhindert](#was-caffeinate-unter-windows-nicht-verhindert). |
@@ -554,7 +556,7 @@ make windows          # caffeinate-x86_64-windows.exe und caffeinate-aarch64-win
 make test-windows     # in Git Bash; als Administrator auch Power Requests und -r
 ```
 
-Ohne make: `zig cc -target x86_64-windows-gnu -O2 -s -o caffeinate.exe caffeinate_win.c -luser32 -ladvapi32 -lpowrprof`.
+Ohne make: `zig cc -target x86_64-windows-gnu -O2 -s -o caffeinate.exe caffeinate_win.c -luser32 -ladvapi32 -lpowrprof -lshell32 -lole32`.
 Jeder andere mingw-w64-gcc oder -clang geht ebenso.
 
 ### Umsetzung
@@ -573,7 +575,11 @@ Die Power Requests zeigt `powercfg /requests` (als Administrator) mit dem Grund,
 `caffeinate asserting forever`. Sie hängen am Prozess und fallen weg, wenn caffeinate endet, auch
 wenn es per Task-Manager beendet wird.
 
-Ohne `-r` braucht caffeinate keine Administratorrechte.
+Ohne `-r` braucht caffeinate keine Administratorrechte. Mit `-r` fragt Windows danach, wenn das
+Terminal keine hat. Ein zweites, verborgenes caffeinate hält dann Windows Update auf und sonst
+nichts; **ein command läuft weiter mit den eigenen Rechten**. Es endet mit dem ersten, auch wenn
+dieses gewaltsam beendet wird, und setzt gleich danach die alten Einstellungen zurück. Wer „Nein“
+wählt, bekommt eine Fehlermeldung, ein command läuft trotzdem.
 
 Mit command startet caffeinate den Befehl und wartet auf ihn, denn Windows kennt kein `exec`. Der
 Befehl bekommt den Rest der Befehlszeile unverändert, caffeinate endet mit seinem Exit-Code. Strg+C
